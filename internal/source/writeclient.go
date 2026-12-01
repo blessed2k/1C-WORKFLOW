@@ -14,6 +14,13 @@ const (
 	WritePathConstant       = "/constant"
 	WritePathRegisterWrite  = "/register-write"
 	WritePathRegisterDelete = "/register-delete"
+	WritePathRead           = "/read"
+	WritePathBatch          = "/batch"
+	WritePathCreated        = "/created"
+	WritePathCleanup        = "/cleanup"
+	WritePathJobRun         = "/job-run"
+	WritePathJobStatus      = "/job-status"
+	WritePathJobSet         = "/job-set"
 )
 
 // WriteClient sends typed write actions to the MCPЗапись extension of a test
@@ -21,7 +28,8 @@ const (
 // X-MCP-Errors: envelope header and ConnectorError for a failure the extension
 // reported (bad input 400, missing object 404, locked object 409, exception 500).
 // A failed fill check or a refused write is not a failure: it comes back in the
-// answer (ok=false, messages, write_error).
+// answer (ok=false, messages, write_error). The HTTP timeout is the one of
+// HTTPSource (300 s): /job-run waits for the job up to 120 s inside the call.
 type WriteClient struct {
 	http *HTTPSource
 }

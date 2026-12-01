@@ -218,13 +218,20 @@ Go-клиент: `HTTPSource.AttachedFile` (`internal/source/httpsource.go`), и
 | Метод | Тело | Инструмент |
 |---|---|---|
 | `GET /info` | — | (проверка подключения: `name`, `version`, `safe_mode`) |
-| `POST /create` | `type, ref, attributes, tabular_sections, mode, dry_run, is_folder, movements` | `create_object` |
-| `POST /update` | то же (`is_folder` только у create) | `update_object` |
+| `POST /create` | `type, ref, attributes, tabular_sections, mode, dry_run, is_folder, movements, based_on, fill_data, copy_from, fill_accounts, tag` | `create_object` |
+| `POST /update` | то же (`is_folder`, `based_on`, `fill_data`, `copy_from`, `tag` только у create) | `update_object` |
 | `POST /post`, `POST /unpost` | `type, ref, dry_run, movements` | `post_document`, `unpost_document` |
 | `POST /deletion-mark` | `type, ref, value, dry_run` | `set_deletion_mark` |
 | `POST /constant` | `name, value, dry_run` | `set_constant` |
 | `POST /register-write` | `type, period, dimensions, resources, attributes, dry_run` | `write_register_record` |
 | `POST /register-delete` | `type, period, dimensions, dry_run` | `delete_register_record` |
+| `POST /read` | `type, ref` | `read_object` |
+| `POST /batch` | `actions, dry_run, tag` | `write_batch` |
+| `POST /created` | `tag, since` | `list_created` |
+| `POST /cleanup` | `tag, dry_run` | `cleanup_created` |
+| `POST /job-run` | `name, wait_seconds` | `run_scheduled_job` |
+| `POST /job-status` | `job_id` | `scheduled_job_status` |
+| `POST /job-set` | `name, use, period_seconds` | `set_scheduled_job` |
 
 - Значения как в параметрах `/query`: дата `2026-10-27` или `2026-10-27T10:00:00`, значение
   перечисления `{type, value}`, `null` даёт пустое значение. Значение, которое платформа
@@ -244,6 +251,43 @@ Go-клиент: `HTTPSource.AttachedFile` (`internal/source/httpsource.go`), и
   документа и код справочника в ответе `dry_run` предварительные: при настоящей записи
   нумератор может выдать другой.
 - Строковую константу очищают пустой строкой `""`; `null` даёт пустое значение типа.
+- Заполнение как в форме (только create, одно из трёх): `based_on` заполняет документ на
+  основании (`Заполнить(Основание)`, основание не того типа даёт 400), `fill_data {…}` передаёт
+  значения заполнения (`Заполнить(Структура)`, значения как в `attributes`), `copy_from` копирует
+  объект под новым `ref`; реквизиты агента ложатся поверх. `based_on` и `copy_from` принимают
+  ссылку в любом виде, как `attributes`: `{type, ref}`, `{type, code}`, `{type, name, owner}`,
+  `{type, predefined}`. `fill_accounts` (только документ, у справочника `true` даёт 400)
+  заполняет пустые счета учёта, как форма, после реквизитов агента: у create по умолчанию
+  включено, `false` выключает только это заполнение «как в форме», а заполнение, которое БП
+  делает сама при записи, остаётся; у update только при явном `true`.
+- `tag` у create (и у пакета) записывает созданный объект в регистр расширения
+  `MCPЗ_СозданныеОбъекты`, только при настоящей записи. `/created {tag, since}` → `items:[{type,
+  ref, presentation, tag, created, deletion_mark}]`; у объекта, которого уже нет в базе,
+  `deletion_mark` равно `null`, `presentation` «<объект удален>». `/cleanup {tag, dry_run}`
+  (`tag` обязателен, без него 400) ставит пометку удаления каждому, своей транзакцией, →
+  `{ok, dry_run, items:[{type, ref, presentation, deletion_mark, ok, error}]}`. Физически ничего
+  не удаляется.
+- `/read {type, ref}` → `{type, ref, presentation, deletion_mark, number, date, posted, code,
+  is_folder, attributes, tabular_sections}` в том же виде, что вход update. Пустая ссылка
+  приходит и принимается как `{type, ref: "00000000-0000-0000-0000-000000000000"}`, пустое
+  перечисление как `{type, value: ""}`.
+- `/batch {actions:[{action, …тело действия}], dry_run, tag}`: `action` одно из `create`, `update`,
+  `post`, `unpost`, `deletion_mark`, `constant`, `register_write`, `register_delete`, не больше 50
+  действий, все одной транзакцией. Первый отказ или исключение откатывает весь пакет; `dry_run`
+  пакета откатывает его в конце, движения документов читаются до отката; `dry_run` внутри
+  действия не принимается. Ответ `{ok, written, dry_run, results:[ответ действия…],
+  failed_index}`, `failed_index` считается от 0. Ошибка ввода одного действия (например, 404)
+  приходит не конвертом на весь пакет, а HTTP 200 с `ok=false`, `failed_index` и
+  `{error: {status, code, message}}` в элементе `results`; у отменённого пакета `written=false`
+  во всех ответах. Конверт 400 на весь пакет только когда `actions` не массив, пуст или длиннее
+  50, неизвестный `action`, `dry_run` у действия, плохой `tag`.
+- Регламентные задания только из белого списка в коде расширения (`MCPЗ_Задания`), остальные
+  дают 400. Задание может ходить во внешние системы с боевыми настройками, скопированными в
+  тестовую базу. `/job-run {name, wait_seconds}` запускает задание фоновым и ждёт его до
+  `wait_seconds` (по умолчанию 60, не больше 120), `/job-status {job_id}`; оба отвечают `{name,
+  job_id, state, messages:[{text}], error, started, finished}`. `/job-set {name, use,
+  period_seconds}` включает или выключает задание и меняет период повтора в течение дня, ответ
+  `{name, use, period_seconds}`. HTTP-таймаут клиента (300 с) переживает ожидание задания.
 - Ответ: `type, ref, created, ok, written, dry_run`, у объекта `presentation, deletion_mark` и
   `number, date, posted` либо `code`; у константы `value, previous_value`; у регистра `record`,
   `replaced` или `deleted`. Проверка заполнения (`messages`) и отказ записи (`write_error`) это

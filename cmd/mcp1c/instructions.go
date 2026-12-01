@@ -113,8 +113,12 @@ var instructionSections = []instrSection{
 	// Only the write profile has these tools, and it has nothing else: the line
 	// never shares the text with the read sections above.
 	{head: "WRITE DATA, test base only:", inline: true, lines: []instrLine{
-		{tools: writeToolNames, format: "%s: dry_run=true first"},
+		{tools: writeDryRunToolNames, format: "%s: dry_run=true first"},
 		{tools: []string{"create_object"}, format: "%s: ref is a UUID you generate, reuse it on a retry"},
+		{tools: []string{"read_object"}, format: "%s: before update_object of a tabular section"},
+		{tools: []string{"list_created", "cleanup_created"}, format: "%s: objects created with tag="},
+		{tools: []string{"run_scheduled_job", "scheduled_job_status", "set_scheduled_job"},
+			format: "%s: whitelisted jobs only, they may call external systems"},
 	}},
 }
 
