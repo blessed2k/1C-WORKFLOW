@@ -75,8 +75,10 @@
   `list_created` и `cleanup_created`: объекты, созданные с `tag`, и пометка их на удаление.
   `run_scheduled_job`, `scheduled_job_status`, `set_scheduled_job`: регламентные задания только из
   белого списка расширения, они могут ходить во внешние системы с боевыми настройками.
-  `create_object`: необязательные `based_on`, `fill_data`, `copy_from` (заполнение как в форме),
-  `fill_accounts` (пустые счета учёта, по умолчанию у документа включено) и `tag`;
+  `create_object`: необязательные `based_on`, `fill_data`, `copy_from` (заполнение как в форме;
+  `based_on` и `copy_from` принимают ссылку в любом виде, как `attributes`), `fill_accounts`
+  (пустые счета учёта документа, по умолчанию включено) и `tag`; у `cleanup_created` `tag`
+  обязателен;
   `update_object`: `fill_accounts`. Нужно расширение `MCPЗапись` 1.0.0.3: сначала оно, потом сервер.
 
 ### Изменено

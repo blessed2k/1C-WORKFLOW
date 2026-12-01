@@ -89,6 +89,7 @@ var контрактыЗаписи = []контрактИнструмента{
 	},
 	{
 		имя:               "cleanup_created",
+		входОбязательные:  []string{"tag"},
 		входПоля:          map[string]string{"base": "string", "tag": "string", "dry_run": "boolean"},
 		выходОбязательные: []string{"base", "ok", "dry_run", "items"},
 	},
@@ -295,6 +296,21 @@ func TestWriteDryRunToolNames(t *testing.T) {
 	}
 }
 
+// TestCleanupCreatedRequiresTag: cleanup without tag never reaches the
+// extension (it would refuse it with 400 anyway).
+func TestCleanupCreatedRequiresTag(t *testing.T) {
+	f, srv := newFakeWriteService(t)
+	cs := сессияКлиента(t, writeOptions(srv.URL+fakeWriteRoot))
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "cleanup_created",
+		Arguments: map[string]any{"dry_run": true}})
+	if err == nil && !res.IsError {
+		t.Fatalf("cleanup without tag must be refused: %s", contentText(res))
+	}
+	if f.count() != 0 {
+		t.Errorf("the service was called %d times", f.count())
+	}
+}
+
 // TestSetScheduledJobRefusesEmptyChange: neither use nor period_seconds is a
 // tool error before any request.
 func TestSetScheduledJobRefusesEmptyChange(t *testing.T) {
@@ -438,6 +454,20 @@ func TestWriteWave2ToolsPostBodyToTheirAction(t *testing.T) {
 			"/create", map[string]any{"type": "Документ.ПоступлениеТоваровУслуг", "ref": ref,
 				"fill_data":     map[string]any{"ВидОперации": map[string]any{"type": "Перечисление.ВидыОперацийПоступлениеТоваровУслуг", "value": "Услуги"}},
 				"fill_accounts": false}},
+		{"create based_on by code", "create_object", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
+			"based_on": map[string]any{"type": "Документ.СчетНаОплатуПокупателю", "code": "00БП-000001"}},
+			"/create", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
+				"based_on": map[string]any{"type": "Документ.СчетНаОплатуПокупателю", "code": "00БП-000001"}}},
+		{"create copy_from by name and owner", "create_object", map[string]any{"type": "Справочник.ДоговорыКонтрагентов", "ref": ref,
+			"copy_from": map[string]any{"type": "Справочник.ДоговорыКонтрагентов", "name": "Основной",
+				"owner": map[string]any{"type": "Справочник.Контрагенты", "code": 15}}},
+			"/create", map[string]any{"type": "Справочник.ДоговорыКонтрагентов", "ref": ref,
+				"copy_from": map[string]any{"type": "Справочник.ДоговорыКонтрагентов", "name": "Основной",
+					"owner": map[string]any{"type": "Справочник.Контрагенты", "code": float64(15)}}}},
+		{"create copy_from predefined", "create_object", map[string]any{"type": "Справочник.ВидыНоменклатуры", "ref": ref,
+			"copy_from": map[string]any{"type": "Справочник.ВидыНоменклатуры", "predefined": "Услуги"}},
+			"/create", map[string]any{"type": "Справочник.ВидыНоменклатуры", "ref": ref,
+				"copy_from": map[string]any{"type": "Справочник.ВидыНоменклатуры", "predefined": "Услуги"}}},
 		{"create copy_from", "create_object", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
 			"copy_from": basis},
 			"/create", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref, "copy_from": basis}},
@@ -501,9 +531,12 @@ func TestWriteWave2ToolsPassTheAnswerThrough(t *testing.T) {
 		"tabular_sections": map[string]any{"Товары": []any{map[string]any{"Количество": 2}}}}
 	f.answer["/batch"] = map[string]any{"ok": false, "written": false, "dry_run": false, "failed_index": 1,
 		"results": []any{map[string]any{"type": "Справочник.Контрагенты", "ref": "r2", "ok": true},
-			map[string]any{"ok": false, "messages": []any{map[string]any{"text": "Не заполнен договор"}}}}}
+			map[string]any{"ok": false, "written": false, "error": map[string]any{
+				"status": 404, "code": "not_found", "message": "Объект Документ.Заказ со ссылкой r9 не найден."}}}}
 	f.answer["/created"] = map[string]any{"items": []any{map[string]any{"type": "Справочник.Контрагенты", "ref": "r2",
-		"presentation": "Ромашка", "tag": "tl843", "created": "2026-12-01T10:00:00", "deletion_mark": false}}}
+		"presentation": "Ромашка", "tag": "tl843", "created": "2026-12-01T10:00:00", "deletion_mark": false},
+		map[string]any{"type": "Документ.Заказ", "ref": "r3", "presentation": "<объект удален>", "tag": "tl843",
+			"created": "2026-12-01T10:05:00", "deletion_mark": nil}}}
 	f.answer["/cleanup"] = map[string]any{"ok": false, "dry_run": true, "items": []any{
 		map[string]any{"type": "Справочник.Контрагенты", "ref": "r2", "presentation": "Ромашка", "deletion_mark": true, "ok": true},
 		map[string]any{"type": "Документ.Заказ", "ref": "r1", "deletion_mark": false, "ok": false, "error": "Объект заблокирован"}}}
@@ -530,14 +563,16 @@ func TestWriteWave2ToolsPassTheAnswerThrough(t *testing.T) {
 		{"write_batch", map[string]any{"actions": []any{map[string]any{"action": "create"}}}, func(t *testing.T, raw []byte) {
 			var out batchOutput
 			_ = json.Unmarshal(raw, &out)
-			if out.OK || out.FailedIndex == nil || *out.FailedIndex != 1 || len(out.Results) != 2 {
+			failed, _ := out.Results[len(out.Results)-1]["error"].(map[string]any)
+			if out.OK || out.FailedIndex == nil || *out.FailedIndex != 1 || len(out.Results) != 2 || failed["code"] != "not_found" {
 				t.Errorf("batch output = %s", raw)
 			}
 		}},
 		{"list_created", map[string]any{"tag": "tl843"}, func(t *testing.T, raw []byte) {
 			var out createdOutput
 			_ = json.Unmarshal(raw, &out)
-			if len(out.Items) != 1 || out.Items[0].Tag != "tl843" || out.Items[0].Created == "" {
+			if len(out.Items) != 2 || out.Items[0].Tag != "tl843" || out.Items[0].Created == "" ||
+				out.Items[0].DeletionMark == nil || *out.Items[0].DeletionMark || out.Items[1].DeletionMark != nil {
 				t.Errorf("created output = %s", raw)
 			}
 		}},
