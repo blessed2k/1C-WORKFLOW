@@ -24,23 +24,26 @@ var контрактыЗаписи = []контрактИнструмента{
 		имя:              "create_object",
 		входОбязательные: []string{"type", "ref"},
 		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "attributes": "object",
-			"tabular_sections": "object", "mode": "string", "dry_run": "boolean"},
+			"tabular_sections": "object", "mode": "string", "dry_run": "boolean", "is_folder": "boolean",
+			"movements": "string"},
 	},
 	{
 		имя:              "update_object",
 		входОбязательные: []string{"type", "ref"},
 		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "attributes": "object",
-			"tabular_sections": "object", "mode": "string", "dry_run": "boolean"},
+			"tabular_sections": "object", "mode": "string", "dry_run": "boolean", "movements": "string"},
 	},
 	{
 		имя:              "post_document",
 		входОбязательные: []string{"type", "ref"},
-		входПоля:         map[string]string{"base": "string", "type": "string", "ref": "string", "dry_run": "boolean"},
+		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "dry_run": "boolean",
+			"movements": "string"},
 	},
 	{
 		имя:              "unpost_document",
 		входОбязательные: []string{"type", "ref"},
-		входПоля:         map[string]string{"base": "string", "type": "string", "ref": "string", "dry_run": "boolean"},
+		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "dry_run": "boolean",
+			"movements": "string"},
 	},
 	{
 		имя:              "set_deletion_mark",
@@ -268,8 +271,19 @@ func TestWriteToolsPostBodyToTheirAction(t *testing.T) {
 			"tabular_sections": map[string]any{"Товары": []any{map[string]any{"Количество": 2}}}},
 			"/update", map[string]any{"type": "Документ.Заказ", "ref": ref, "mode": "post",
 				"tabular_sections": map[string]any{"Товары": []any{map[string]any{"Количество": float64(2)}}}}},
+		{"create_object", map[string]any{"type": "Справочник.Номенклатура", "ref": ref, "is_folder": true,
+			"attributes": map[string]any{"Родитель": map[string]any{"type": "Справочник.Номенклатура", "name": "Услуги"}}},
+			"/create", map[string]any{"type": "Справочник.Номенклатура", "ref": ref,
+				"attributes": map[string]any{"Родитель": map[string]any{"type": "Справочник.Номенклатура", "name": "Услуги"}},
+				"is_folder":  true}},
+		{"update_object", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "full"},
+			"/update", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "full"}},
 		{"post_document", map[string]any{"type": "Документ.Заказ", "ref": ref},
 			"/post", map[string]any{"type": "Документ.Заказ", "ref": ref}},
+		{"post_document", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "none"},
+			"/post", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "none"}},
+		{"unpost_document", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "compact"},
+			"/unpost", map[string]any{"type": "Документ.Заказ", "ref": ref, "movements": "compact"}},
 		{"unpost_document", map[string]any{"type": "Документ.Заказ", "ref": ref, "dry_run": true},
 			"/unpost", map[string]any{"type": "Документ.Заказ", "ref": ref, "dry_run": true}},
 		{"set_deletion_mark", map[string]any{"type": "Документ.Заказ", "ref": ref, "value": false},
@@ -319,6 +333,7 @@ func TestWriteToolPassesTheAnswerThrough(t *testing.T) {
 	f.answer["/post"] = map[string]any{
 		"type": "Документ.Заказ", "ref": "r1", "ok": true, "written": false, "dry_run": true, "posted": true,
 		"movements": map[string]any{"РегистрНакопления.Товары": []any{map[string]any{"Количество": 2}}},
+		"warnings":  []any{"Время документа изменено подпиской: 10:00:00 → 23:59:59."},
 	}
 	f.answer["/create"] = map[string]any{
 		"type": "Справочник.Контрагенты", "ref": "r2", "created": true, "ok": false, "written": false,
@@ -330,12 +345,18 @@ func TestWriteToolPassesTheAnswerThrough(t *testing.T) {
 	if res.IsError || out.Posted == nil || !*out.Posted || len(out.Movements["РегистрНакопления.Товары"]) != 1 {
 		t.Errorf("post dry_run output = %+v (%s)", out, contentText(res))
 	}
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "подпиской") {
+		t.Errorf("post warnings = %q", out.Warnings)
+	}
 	res, out = callWrite(t, cs, "create_object", map[string]any{"type": "Справочник.Контрагенты", "ref": "r2"})
 	if res.IsError {
 		t.Fatalf("a refused write must not be a tool error: %s", contentText(res))
 	}
 	if out.OK || len(out.Messages) != 1 || out.Messages[0].Field != "Наименование" || out.Created == nil || !*out.Created {
 		t.Errorf("create output = %+v", out)
+	}
+	if out.Warnings != nil {
+		t.Errorf("an answer without warnings must not get them: %q", out.Warnings)
 	}
 }
 

@@ -218,17 +218,25 @@ Go-клиент: `HTTPSource.AttachedFile` (`internal/source/httpsource.go`), и
 | Метод | Тело | Инструмент |
 |---|---|---|
 | `GET /info` | — | (проверка подключения: `name`, `version`, `safe_mode`) |
-| `POST /create` | `type, ref, attributes, tabular_sections, mode, dry_run` | `create_object` |
-| `POST /update` | то же | `update_object` |
-| `POST /post`, `POST /unpost` | `type, ref, dry_run` | `post_document`, `unpost_document` |
+| `POST /create` | `type, ref, attributes, tabular_sections, mode, dry_run, is_folder, movements` | `create_object` |
+| `POST /update` | то же (`is_folder` только у create) | `update_object` |
+| `POST /post`, `POST /unpost` | `type, ref, dry_run, movements` | `post_document`, `unpost_document` |
 | `POST /deletion-mark` | `type, ref, value, dry_run` | `set_deletion_mark` |
 | `POST /constant` | `name, value, dry_run` | `set_constant` |
 | `POST /register-write` | `type, period, dimensions, resources, attributes, dry_run` | `write_register_record` |
 | `POST /register-delete` | `type, period, dimensions, dry_run` | `delete_register_record` |
 
-- Значения как в параметрах `/query`: дата `2026-10-27` или `2026-10-27T10:00:00`, ссылка
-  `{type, ref}`, значение перечисления `{type, value}`, `null` даёт пустое значение. Значение,
-  которое платформа исказила бы при записи (длинная строка, лишние знаки числа), даёт ошибку.
+- Значения как в параметрах `/query`: дата `2026-10-27` или `2026-10-27T10:00:00`, значение
+  перечисления `{type, value}`, `null` даёт пустое значение. Значение, которое платформа
+  исказила бы при записи (длинная строка, лишние знаки числа), даёт ошибку.
+- Ссылка задаётся одним из видов: `{type, ref}` (UUID), `{type, code}`, `{type, name}` (у
+  подчинённого справочника с необязательным `owner`, ссылкой в тех же видах) или
+  `{type, predefined}` (имя предопределённого элемента). Если по коду или наименованию нашлось
+  несколько элементов, расширение отвечает ошибкой со списком кандидатов.
+- `is_folder=true` (только create) создаёт группу иерархического справочника.
+- `movements` управляет движениями документа в ответе: `compact` по умолчанию (Дт, Кт, сумма,
+  субконто представлениями, без пустых полей), `full` (все поля записей), `none` (без движений).
+  Движения приходят и после настоящего проведения, не только в `dry_run`.
 - `ref` у create задаёт агент: повтор create с тем же `ref` возвращает существующий объект
   (`created=false`) и ничего не меняет.
 - Одно действие идёт одной транзакцией. `dry_run=true` записывает и отменяет транзакцию; у
@@ -239,7 +247,9 @@ Go-клиент: `HTTPSource.AttachedFile` (`internal/source/httpsource.go`), и
 - Ответ: `type, ref, created, ok, written, dry_run`, у объекта `presentation, deletion_mark` и
   `number, date, posted` либо `code`; у константы `value, previous_value`; у регистра `record`,
   `replaced` или `deleted`. Проверка заполнения (`messages`) и отказ записи (`write_error`) это
-  `ok=false`, а не ошибка: данные не записаны, агент их исправляет.
+  `ok=false`, а не ошибка: данные не записаны, агент их исправляет. `warnings` (массив строк)
+  называет то, что база изменила сама, без просьбы агента: например, время документа сдвинула
+  подписка БП.
 - Ошибка входных данных уходит конвертом, как у этого коннектора: 400 (`bad_request`),
   404 (`not_found`: объекта нет), 409 (`locked`: объект открыт пользователем), 500
   (`internal_error`, подробности в журнале регистрации, событие `MCPЗапись.Ошибка`).

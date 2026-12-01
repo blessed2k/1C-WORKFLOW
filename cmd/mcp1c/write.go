@@ -73,10 +73,12 @@ type objectWriteInput struct {
 	Base            string                      `json:"base,omitempty" jsonschema:"test base to write to (see list_bases); omit for the active one"`
 	Type            string                      `json:"type" jsonschema:"full metadata name: Справочник.Контрагенты or Документ.РеализацияТоваровУслуг"`
 	Ref             string                      `json:"ref" jsonschema:"UUID of the object; for create generate it yourself and send the same ref on a retry: a repeated create returns the existing object (created=false) instead of a duplicate"`
-	Attributes      map[string]any              `json:"attributes,omitempty" jsonschema:"attribute values by name: a date as 2026-10-27 or 2026-10-27T10:00:00, a reference as {type, ref}, an enum value as {type, value}, null for an empty value"`
+	Attributes      map[string]any              `json:"attributes,omitempty" jsonschema:"attribute values by name: a date as 2026-10-27 or 2026-10-27T10:00:00, an enum value as {type, value}, null for an empty value; a reference as {type, ref} (UUID), {type, code}, {type, name} (for a subordinate catalog with an optional owner, a reference in the same form) or {type, predefined}; when code or name matches several items the extension refuses with the list of candidates"`
 	TabularSections map[string][]map[string]any `json:"tabular_sections,omitempty" jsonschema:"tabular sections by name, each an array of rows (field values as in attributes); a section that is sent replaces all its rows"`
 	Mode            string                      `json:"mode,omitempty" jsonschema:"write or post (documents only); for update of a posted document omit it: it is reposted, as from its form"`
 	DryRun          bool                        `json:"dry_run,omitempty" jsonschema:"write and roll back: the answer shows the result and, for a document, its movements, nothing stays in the base; number and code in it are provisional, the real write may get others"`
+	IsFolder        bool                        `json:"is_folder,omitempty" jsonschema:"create only: create a group (folder) of a hierarchical catalog instead of an item"`
+	Movements       string                      `json:"movements,omitempty" jsonschema:"document movements in the answer: compact (default), full or none; see the tool description"`
 }
 
 func (in objectWriteInput) target() string { return in.Base }
@@ -87,10 +89,11 @@ func (in objectWriteInput) body() any {
 }
 
 type documentStateInput struct {
-	Base   string `json:"base,omitempty" jsonschema:"test base to write to (see list_bases); omit for the active one"`
-	Type   string `json:"type" jsonschema:"full metadata name of the document: Документ.РеализацияТоваровУслуг"`
-	Ref    string `json:"ref" jsonschema:"UUID of the document"`
-	DryRun bool   `json:"dry_run,omitempty" jsonschema:"write and roll back; for post the answer shows the movements"`
+	Base      string `json:"base,omitempty" jsonschema:"test base to write to (see list_bases); omit for the active one"`
+	Type      string `json:"type" jsonschema:"full metadata name of the document: Документ.РеализацияТоваровУслуг"`
+	Ref       string `json:"ref" jsonschema:"UUID of the document"`
+	DryRun    bool   `json:"dry_run,omitempty" jsonschema:"write and roll back; for post the answer shows the movements"`
+	Movements string `json:"movements,omitempty" jsonschema:"document movements in the answer of post_document: compact (default), full or none; see its description"`
 }
 
 func (in documentStateInput) target() string { return in.Base }
@@ -169,7 +172,9 @@ type writeMessage struct {
 
 // writeOutput is the answer of every write tool: the base it went to plus the
 // result of the extension. ok=false with messages or write_error is a refused
-// write the agent can fix, not a tool error.
+// write the agent can fix, not a tool error. Warnings name what the base did on
+// its own and the agent did not ask for (a BP subscription moved the document
+// time).
 type writeOutput struct {
 	Base          string                      `json:"base"`
 	Type          string                      `json:"type,omitempty"`
@@ -192,6 +197,7 @@ type writeOutput struct {
 	Replaced      *bool                       `json:"replaced,omitempty"`
 	Record        map[string]any              `json:"record,omitempty"`
 	Deleted       *int                        `json:"deleted,omitempty"`
+	Warnings      []string                    `json:"warnings,omitempty"`
 }
 
 // addWriteTool registers one write tool that posts its input to path.
@@ -220,14 +226,15 @@ var writeToolNames = []string{
 // registerWriteTools wires the write actions of the MCPЗапись extension.
 func registerWriteTools(server *mcp.Server, wp writeProvider) {
 	const dryRunHint = " Call it with dry_run=true first, then without it; a number or code in a dry_run answer is provisional, take the one from the real write. Pass base=<name> to target one base for this call."
+	const movementsHint = " Movements of a posted document come back after a real posting too, compact by default (Dr, Cr, amount, subconto as presentations, no empty fields); movements=full gives all record fields, movements=none drops them. warnings in the answer name what the base changed on its own (a subscription moved the document time)."
 	addWriteTool[objectWriteInput](server, wp, "create_object",
-		"Creates a catalog item or a document in a TEST base, as a user would from its form: filling defaults, fill check, write (mode=post also posts a document). Fill-check messages and a refused write come back as ok=false with messages/write_error, nothing is written then; fix the data and repeat."+dryRunHint,
+		"Creates a catalog item or a document in a TEST base, as a user would from its form: filling defaults, fill check, write (mode=post also posts a document); is_folder=true creates a group of a hierarchical catalog. Fill-check messages and a refused write come back as ok=false with messages/write_error, nothing is written then; fix the data and repeat."+movementsHint+dryRunHint,
 		source.WritePathCreate)
 	addWriteTool[objectWriteInput](server, wp, "update_object",
-		"Changes attributes and tabular sections of an existing catalog item or document in a TEST base; a tabular section that is sent replaces all its rows, the others stay. The object is locked while it is written, so an object open in a user's form is not overwritten (locked error)."+dryRunHint,
+		"Changes attributes and tabular sections of an existing catalog item or document in a TEST base; a tabular section that is sent replaces all its rows, the others stay. The object is locked while it is written, so an object open in a user's form is not overwritten (locked error)."+movementsHint+dryRunHint,
 		source.WritePathUpdate)
 	addWriteTool[documentStateInput](server, wp, "post_document",
-		"Posts a document in a TEST base, as the Post button does. With dry_run=true the answer lists the movements the posting would make (registers and their records) and nothing stays: use it to check posting without leaving data."+dryRunHint,
+		"Posts a document in a TEST base, as the Post button does. With dry_run=true the answer lists the movements the posting would make (registers and their records) and nothing stays: use it to check posting without leaving data."+movementsHint+dryRunHint,
 		source.WritePathPost)
 	addWriteTool[documentStateInput](server, wp, "unpost_document",
 		"Cancels the posting of a document in a TEST base: its movements are removed, the document stays."+dryRunHint,
