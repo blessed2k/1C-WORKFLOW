@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestWriteClientDo: the client posts JSON to the action path under the service
@@ -37,6 +38,15 @@ func TestWriteClientDo(t *testing.T) {
 	}
 	if gotBody["type"] != "Справочник.Контрагенты" || !out.OK || out.Ref != "r1" {
 		t.Errorf("body %v, answer %+v", gotBody, out)
+	}
+}
+
+// TestWriteClientOutlivesJobWait: /job-run waits for the job up to 120 s inside
+// one call, so the HTTP timeout must leave room above it.
+func TestWriteClientOutlivesJobWait(t *testing.T) {
+	const maxJobWait = 120 * time.Second
+	if got := NewWriteClient("http://localhost/base/hs/mcp-write", "", "").http.client.Timeout; got < maxJobWait+30*time.Second {
+		t.Fatalf("HTTP timeout %v does not outlive a job wait of %v", got, maxJobWait)
 	}
 }
 

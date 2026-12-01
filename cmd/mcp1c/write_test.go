@@ -25,13 +25,15 @@ var контрактыЗаписи = []контрактИнструмента{
 		входОбязательные: []string{"type", "ref"},
 		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "attributes": "object",
 			"tabular_sections": "object", "mode": "string", "dry_run": "boolean", "is_folder": "boolean",
-			"movements": "string"},
+			"movements": "string", "based_on": "object", "fill_data": "object", "copy_from": "object",
+			"fill_accounts": "boolean", "tag": "string"},
 	},
 	{
 		имя:              "update_object",
 		входОбязательные: []string{"type", "ref"},
 		входПоля: map[string]string{"base": "string", "type": "string", "ref": "string", "attributes": "object",
-			"tabular_sections": "object", "mode": "string", "dry_run": "boolean", "movements": "string"},
+			"tabular_sections": "object", "mode": "string", "dry_run": "boolean", "movements": "string",
+			"fill_accounts": "boolean"},
 	},
 	{
 		имя:              "post_document",
@@ -68,9 +70,50 @@ var контрактыЗаписи = []контрактИнструмента{
 		входПоля: map[string]string{"base": "string", "type": "string", "period": "string", "dimensions": "object",
 			"dry_run": "boolean"},
 	},
+	{
+		имя:               "read_object",
+		входОбязательные:  []string{"type", "ref"},
+		входПоля:          map[string]string{"base": "string", "type": "string", "ref": "string"},
+		выходОбязательные: []string{"base", "type", "ref"},
+	},
+	{
+		имя:               "write_batch",
+		входОбязательные:  []string{"actions"},
+		входПоля:          map[string]string{"base": "string", "actions": "array", "dry_run": "boolean", "tag": "string"},
+		выходОбязательные: []string{"base", "ok", "written", "dry_run", "results"},
+	},
+	{
+		имя:               "list_created",
+		входПоля:          map[string]string{"base": "string", "tag": "string", "since": "string"},
+		выходОбязательные: []string{"base", "items"},
+	},
+	{
+		имя:               "cleanup_created",
+		входПоля:          map[string]string{"base": "string", "tag": "string", "dry_run": "boolean"},
+		выходОбязательные: []string{"base", "ok", "dry_run", "items"},
+	},
+	{
+		имя:               "run_scheduled_job",
+		входОбязательные:  []string{"name"},
+		входПоля:          map[string]string{"base": "string", "name": "string", "wait_seconds": "integer"},
+		выходОбязательные: []string{"base", "name", "job_id", "state"},
+	},
+	{
+		имя:               "scheduled_job_status",
+		входОбязательные:  []string{"job_id"},
+		входПоля:          map[string]string{"base": "string", "job_id": "string"},
+		выходОбязательные: []string{"base", "name", "job_id", "state"},
+	},
+	{
+		имя:               "set_scheduled_job",
+		входОбязательные:  []string{"name"},
+		входПоля:          map[string]string{"base": "string", "name": "string", "use": "boolean", "period_seconds": "integer"},
+		выходОбязательные: []string{"base", "name", "use"},
+	},
 }
 
-// выходЗаписи is the answer shape every write tool shares.
+// выходЗаписиОбязательные is the answer shape the write actions share; a
+// contract with its own выходОбязательные (reads, batch, jobs) overrides it.
 var выходЗаписиОбязательные = []string{"base", "ok", "written", "dry_run"}
 
 // fakeWriteService stands in for the MCPЗапись extension: it records each call
@@ -151,7 +194,7 @@ func callWrite(t *testing.T, cs *mcp.ClientSession, name string, args map[string
 }
 
 // TestWriteProfileSurface: the write server registers server_info, the base
-// switching and the eight write tools, nothing else, in live and offline start.
+// switching and the write tools, nothing else, in live and offline start.
 func TestWriteProfileSurface(t *testing.T) {
 	want := append([]string{"server_info", "list_bases", "set_base"}, writeToolNames...)
 	sort.Strings(want)
@@ -221,10 +264,52 @@ func TestКонтрактИнструментовЗаписи(t *testing.T) {
 			t.Fatalf("%s: нет выходной схемы", контракт.имя)
 		}
 		выходОбязательные, _ := схемаЗаписи(t, инструмент.OutputSchema)
-		сверитьОбязательные(t, "выход", контракт.имя, выходЗаписиОбязательные, выходОбязательные)
+		ожидаемыйВыход := выходЗаписиОбязательные
+		if контракт.выходОбязательные != nil {
+			ожидаемыйВыход = контракт.выходОбязательные
+		}
+		сверитьОбязательные(t, "выход", контракт.имя, ожидаемыйВыход, выходОбязательные)
 		if len([]rune(инструмент.Description)) < 40 {
 			t.Errorf("%s: короткое описание", контракт.имя)
 		}
+	}
+}
+
+// TestWriteDryRunToolNames: a write tool is in writeDryRunToolNames (and gets
+// "dry_run=true first" in the instructions) exactly when its input has dry_run.
+func TestWriteDryRunToolNames(t *testing.T) {
+	список, err := сессияКлиента(t, writeOptions("http://localhost/base/hs/mcp-write")).
+		ListTools(context.Background(), &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, инструмент := range список.Tools {
+		if !slices.Contains(writeToolNames, инструмент.Name) {
+			continue
+		}
+		_, поля := схемаЗаписи(t, инструмент.InputSchema)
+		_, естьDryRun := поля["dry_run"]
+		if вСписке := slices.Contains(writeDryRunToolNames, инструмент.Name); вСписке != естьDryRun {
+			t.Errorf("%s: dry_run во входе %v, в writeDryRunToolNames %v", инструмент.Name, естьDryRun, вСписке)
+		}
+	}
+}
+
+// TestSetScheduledJobRefusesEmptyChange: neither use nor period_seconds is a
+// tool error before any request.
+func TestSetScheduledJobRefusesEmptyChange(t *testing.T) {
+	f, srv := newFakeWriteService(t)
+	cs := сессияКлиента(t, writeOptions(srv.URL+fakeWriteRoot))
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "set_scheduled_job",
+		Arguments: map[string]any{"name": "Задание"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(contentText(res), "use или period_seconds") {
+		t.Errorf("want a refusal naming use and period_seconds, got %s", contentText(res))
+	}
+	if f.count() != 0 {
+		t.Errorf("the service was called %d times", f.count())
 	}
 }
 
@@ -326,6 +411,179 @@ func TestWriteToolsPostBodyToTheirAction(t *testing.T) {
 	}
 }
 
+// TestWriteWave2ToolsPostBodyToTheirAction: the second-wave tools and the new
+// create fields reach their paths with the keys the extension reads; a field
+// that is not sent stays out of the body (fill_accounts=false is sent).
+func TestWriteWave2ToolsPostBodyToTheirAction(t *testing.T) {
+	f, srv := newFakeWriteService(t)
+	cs := сессияКлиента(t, writeOptions(srv.URL+fakeWriteRoot))
+	ref := "6f1c3e9a-1111-4222-8333-944455556666"
+	basis := map[string]any{"type": "Документ.СчетНаОплатуПокупателю", "ref": "0a0b0c0d-1111-4222-8333-944455556666"}
+	createAction := map[string]any{"action": "create", "type": "Справочник.Контрагенты", "ref": ref,
+		"attributes": map[string]any{"Наименование": "Ромашка"}}
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+		path string
+		body map[string]any
+	}{
+		{"create based_on", "create_object", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
+			"based_on": basis, "tag": "tl843", "dry_run": true},
+			"/create", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref, "dry_run": true,
+				"based_on": basis, "tag": "tl843"}},
+		{"create fill_data", "create_object", map[string]any{"type": "Документ.ПоступлениеТоваровУслуг", "ref": ref,
+			"fill_data":     map[string]any{"ВидОперации": map[string]any{"type": "Перечисление.ВидыОперацийПоступлениеТоваровУслуг", "value": "Услуги"}},
+			"fill_accounts": false},
+			"/create", map[string]any{"type": "Документ.ПоступлениеТоваровУслуг", "ref": ref,
+				"fill_data":     map[string]any{"ВидОперации": map[string]any{"type": "Перечисление.ВидыОперацийПоступлениеТоваровУслуг", "value": "Услуги"}},
+				"fill_accounts": false}},
+		{"create copy_from", "create_object", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
+			"copy_from": basis},
+			"/create", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref, "copy_from": basis}},
+		{"update fill_accounts", "update_object", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref,
+			"fill_accounts": true},
+			"/update", map[string]any{"type": "Документ.РеализацияТоваровУслуг", "ref": ref, "fill_accounts": true}},
+		{"read", "read_object", map[string]any{"type": "Документ.Заказ", "ref": ref, "base": "default"},
+			"/read", map[string]any{"type": "Документ.Заказ", "ref": ref}},
+		{"batch", "write_batch", map[string]any{"actions": []any{createAction,
+			map[string]any{"action": "post", "type": "Документ.Заказ", "ref": ref}}, "dry_run": true, "tag": "tl843"},
+			"/batch", map[string]any{"actions": []any{createAction,
+				map[string]any{"action": "post", "type": "Документ.Заказ", "ref": ref}}, "dry_run": true, "tag": "tl843"}},
+		{"created all", "list_created", map[string]any{},
+			"/created", map[string]any{}},
+		{"created by tag", "list_created", map[string]any{"tag": "tl843", "since": "2026-12-01"},
+			"/created", map[string]any{"tag": "tl843", "since": "2026-12-01"}},
+		{"cleanup", "cleanup_created", map[string]any{"tag": "tl843", "dry_run": true},
+			"/cleanup", map[string]any{"tag": "tl843", "dry_run": true}},
+		{"job run default wait", "run_scheduled_job", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию"},
+			"/job-run", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию"}},
+		{"job run wait", "run_scheduled_job", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "wait_seconds": 120},
+			"/job-run", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "wait_seconds": float64(120)}},
+		{"job status", "scheduled_job_status", map[string]any{"job_id": "b1"},
+			"/job-status", map[string]any{"job_id": "b1"}},
+		{"job set off", "set_scheduled_job", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "use": false},
+			"/job-set", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "use": false}},
+		{"job set period", "set_scheduled_job", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "period_seconds": 3600},
+			"/job-set", map[string]any{"name": "кубик_адаптация_ВыпискиПоРасписанию", "period_seconds": float64(3600)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError {
+				t.Fatalf("tool error: %s", contentText(res))
+			}
+			path, body, _, _ := f.last(t)
+			if path != tc.path {
+				t.Errorf("path = %s, want %s", path, tc.path)
+			}
+			gotBody, _ := json.Marshal(body)
+			wantBody, _ := json.Marshal(tc.body)
+			if string(gotBody) != string(wantBody) {
+				t.Errorf("body = %s, want %s", gotBody, wantBody)
+			}
+			if out, _ := res.StructuredContent.(map[string]any); out["base"] != "default" {
+				t.Errorf("output = %v", res.StructuredContent)
+			}
+		})
+	}
+}
+
+// TestWriteWave2ToolsPassTheAnswerThrough: the answers of the read, batch,
+// cleanup and job actions reach the agent in their own shapes.
+func TestWriteWave2ToolsPassTheAnswerThrough(t *testing.T) {
+	f, srv := newFakeWriteService(t)
+	f.answer["/read"] = map[string]any{"type": "Документ.Заказ", "ref": "r1", "presentation": "Заказ 1",
+		"deletion_mark": false, "number": "00-1", "date": "2026-12-01T10:00:00", "posted": true,
+		"attributes":       map[string]any{"Контрагент": map[string]any{"type": "Справочник.Контрагенты", "ref": "r2"}},
+		"tabular_sections": map[string]any{"Товары": []any{map[string]any{"Количество": 2}}}}
+	f.answer["/batch"] = map[string]any{"ok": false, "written": false, "dry_run": false, "failed_index": 1,
+		"results": []any{map[string]any{"type": "Справочник.Контрагенты", "ref": "r2", "ok": true},
+			map[string]any{"ok": false, "messages": []any{map[string]any{"text": "Не заполнен договор"}}}}}
+	f.answer["/created"] = map[string]any{"items": []any{map[string]any{"type": "Справочник.Контрагенты", "ref": "r2",
+		"presentation": "Ромашка", "tag": "tl843", "created": "2026-12-01T10:00:00", "deletion_mark": false}}}
+	f.answer["/cleanup"] = map[string]any{"ok": false, "dry_run": true, "items": []any{
+		map[string]any{"type": "Справочник.Контрагенты", "ref": "r2", "presentation": "Ромашка", "deletion_mark": true, "ok": true},
+		map[string]any{"type": "Документ.Заказ", "ref": "r1", "deletion_mark": false, "ok": false, "error": "Объект заблокирован"}}}
+	f.answer["/job-run"] = map[string]any{"name": "Задание", "job_id": "b1", "state": "Активно",
+		"messages": []any{map[string]any{"text": "Загружено 3 выписки"}}, "error": nil, "started": "2026-12-01T10:00:00", "finished": nil}
+	f.answer["/job-status"] = map[string]any{"name": "Задание", "job_id": "b1", "state": "Завершено",
+		"messages": []any{}, "error": "", "started": "2026-12-01T10:00:00", "finished": "2026-12-01T10:00:40"}
+	f.answer["/job-set"] = map[string]any{"name": "Задание", "use": false, "period_seconds": 3600}
+	cs := сессияКлиента(t, writeOptions(srv.URL+fakeWriteRoot))
+
+	for _, tc := range []struct {
+		tool  string
+		args  map[string]any
+		check func(t *testing.T, raw []byte)
+	}{
+		{"read_object", map[string]any{"type": "Документ.Заказ", "ref": "r1"}, func(t *testing.T, raw []byte) {
+			var out readOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.Base != "default" || out.Posted == nil || !*out.Posted || out.Number != "00-1" ||
+				len(out.TabularSections["Товары"]) != 1 || out.Attributes["Контрагент"] == nil {
+				t.Errorf("read output = %s", raw)
+			}
+		}},
+		{"write_batch", map[string]any{"actions": []any{map[string]any{"action": "create"}}}, func(t *testing.T, raw []byte) {
+			var out batchOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.OK || out.FailedIndex == nil || *out.FailedIndex != 1 || len(out.Results) != 2 {
+				t.Errorf("batch output = %s", raw)
+			}
+		}},
+		{"list_created", map[string]any{"tag": "tl843"}, func(t *testing.T, raw []byte) {
+			var out createdOutput
+			_ = json.Unmarshal(raw, &out)
+			if len(out.Items) != 1 || out.Items[0].Tag != "tl843" || out.Items[0].Created == "" {
+				t.Errorf("created output = %s", raw)
+			}
+		}},
+		{"cleanup_created", map[string]any{"tag": "tl843", "dry_run": true}, func(t *testing.T, raw []byte) {
+			var out cleanupOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.OK || !out.DryRun || len(out.Items) != 2 || !out.Items[0].DeletionMark || out.Items[1].Error == "" {
+				t.Errorf("cleanup output = %s", raw)
+			}
+		}},
+		{"run_scheduled_job", map[string]any{"name": "Задание"}, func(t *testing.T, raw []byte) {
+			var out jobOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.JobID != "b1" || out.State != "Активно" || len(out.Messages) != 1 || out.Finished != "" {
+				t.Errorf("job output = %s", raw)
+			}
+		}},
+		{"scheduled_job_status", map[string]any{"job_id": "b1"}, func(t *testing.T, raw []byte) {
+			var out jobOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.Base != "default" || out.Name != "Задание" || out.State != "Завершено" || out.Finished == "" {
+				t.Errorf("job status output = %s", raw)
+			}
+		}},
+		{"set_scheduled_job", map[string]any{"name": "Задание", "use": false}, func(t *testing.T, raw []byte) {
+			var out jobSetOutput
+			_ = json.Unmarshal(raw, &out)
+			if out.Use || out.PeriodSeconds == nil || *out.PeriodSeconds != 3600 {
+				t.Errorf("job set output = %s", raw)
+			}
+		}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.IsError {
+				t.Fatalf("tool error: %s", contentText(res))
+			}
+			raw, _ := json.Marshal(res.StructuredContent)
+			tc.check(t, raw)
+		})
+	}
+}
+
 // TestWriteToolPassesTheAnswerThrough: the fields of the extension answer reach
 // the agent, including a refused write that is not a tool error.
 func TestWriteToolPassesTheAnswerThrough(t *testing.T) {
@@ -376,6 +634,42 @@ func TestWriteToolReportsTheEnvelope(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("error %q does not name %q", text, want)
 		}
+	}
+}
+
+// TestWriteWave2ToolsReportTheEnvelope: a refusal of the new actions (a job off
+// the whitelist, dry_run inside a batch action) is a tool error naming the
+// base, status and the extension text, not an empty answer.
+func TestWriteWave2ToolsReportTheEnvelope(t *testing.T) {
+	f, srv := newFakeWriteService(t)
+	f.answer["/job-run"] = map[string]any{"error": map[string]any{
+		"status": 400, "code": "bad_request", "message": "Задание Прочее не входит в список разрешённых."}}
+	f.answer["/batch"] = map[string]any{"error": map[string]any{
+		"status": 400, "code": "bad_request", "message": "Действие 0: dry_run внутри пакета не принимается."}}
+	cs := сессияКлиента(t, writeOptions(srv.URL+fakeWriteRoot))
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"run_scheduled_job", map[string]any{"name": "Прочее"}, "не входит в список"},
+		{"write_batch", map[string]any{"actions": []any{map[string]any{"action": "create", "dry_run": true}}}, "dry_run внутри пакета"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := contentText(res)
+			if !res.IsError {
+				t.Fatalf("an envelope error must be a tool error: %s", text)
+			}
+			for _, want := range []string{"base default", "400", "bad_request", tc.want} {
+				if !strings.Contains(text, want) {
+					t.Errorf("error %q does not name %q", text, want)
+				}
+			}
+		})
 	}
 }
 
