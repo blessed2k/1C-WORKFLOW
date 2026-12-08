@@ -66,6 +66,7 @@ live HTTP-коннектор по требованию на каждый выз�
 - `internal/graphweb` — SPA-карта объектного графа в браузере (ассеты, сервировка, эпохи)
 - `internal/arch` — гард на граф импортов (обычные `go test`, не отдельный линтер)
 - `internal/{source,onec,standards,syntax,validate}`: легаси-слой инструментов, без индекса, по запросу читает XML/live-коннектор; кэш разобранных коллекций живёт здесь (`internal/source/cache.go`); новый код не импортирует этот слой, кроме `internal/syntax`
+- `internal/gateway`: шлюз HTTP-режима (подкоманда `mcp1c gateway`): подпись JWT для публикации 1С с входом по токену, вход пользователей по OAuth, список допуска, журнал; комментарии по-английски, как в `cmd/mcp1c`; легаси-слой не импортирует (`internal/arch`), вызовы коннектора делает `cmd/mcp1c/gateway.go`
 - `connector` — исходники BSL-расширения `МCPКоннектор` (live-режим), отдельный деплой от Go-кода
 - `evals`: задачи и раннер оценки качества `get_context_for_task` (`docs/evaluation-report.md`); `evals/findapi`: эталон и счётчик качества `find_api` (`docs/find-api-eval.md`)
 - `tools` — вспомогательные python-скрипты вне сборки: `measure_cache_rss.py` (замер памяти), `bsl_ls_report.py` (компактный отчёт bsl-language-server), `hooks/bsl_ready_methods.py` (хук Claude Code: ходовые методы БСП на первом обращении к `.bsl` и напоминание проверить записанный BSL на готовые методы)
@@ -335,6 +336,8 @@ tunables процесса:
 - `MCP_1C_BASE_URL`, `MCP_1C_USER`, `MCP_1C_PASSWORD` (`--base`/`--user`/`--password`) —
   live-режим через HTTP-коннектор (`connector/`)
 - `MCP_1C_BASES` (`--bases`) — JSON со списком live-баз, мульти-база, переключение `set_base`
+- `MCP_1C_GATEWAY_BASE` (`mcp1c gateway -base`): URL коннектора в публикации 1С с входом по JWT;
+  прочие настройки шлюза только флагами (`docs/install.md`, раздел «Шлюз»)
 - `MCP_1C_PROJECTS_ROOT` (`--projects-root`) — корень workspace нового индексного слоя:
   здесь живут `.mcp1c/registry.json` и SQLite-эпохи всех проектов, независимо от того, где
   лежат исходники самого проекта. Без него (или с нечитаемым реестром) индексные
@@ -357,6 +360,10 @@ tunables процесса:
   real-dump тестов перехватчиков проведения (формат — в «Команды»)
 - `ONEC_REAL_DUMP`, `ONEC_REAL_FORM`, `ONEC_REAL_OBJECT`, `ONEC_FIND`, `ONEC_HBK` — легаси-тесты
   `internal/source` на реальных данных, независимый от `ONEC_DUMP` набор
+- `MCP_1C_GATEWAY_IT_BASE`, `MCP_1C_GATEWAY_IT_KEY`, `MCP_1C_GATEWAY_IT_USER`,
+  `MCP_1C_GATEWAY_IT_USER_NO_TOKEN`: шлюз против настоящей публикации 1С с входом по JWT
+  (`cmd/mcp1c/gateway_live_test.go`): URL коннектора публикации, файл ключа подписи, пользователь
+  с входом по токену и, по желанию, пользователь без него
 
 ## Тесты
 

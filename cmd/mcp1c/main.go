@@ -25,7 +25,8 @@ var version = "0.1.0-dev"
 func main() {
 	// Ветвление по подкоманде: `graph` уводит в graph-режим
 	// (cmd/mcp1c/graph.go), `validate-bsl` проверяет .bsl файлы проверками
-	// validate_bsl и выходит (cmd/mcp1c/validatecli.go). Всё остальное —
+	// validate_bsl и выходит (cmd/mcp1c/validatecli.go), `gateway` поднимает
+	// шлюз MCP по HTTP со входом пользователей 1С (cmd/mcp1c/gatewaycmd.go). Всё остальное —
 	// включая отсутствие аргументов и любой флаг, начинающийся с "-" — ведёт
 	// себя РОВНО как раньше, через parseFlags/newServer ниже. Обратная
 	// совместимость закрыта TestMainDispatchDefaultsToStdio.
@@ -34,6 +35,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "validate-bsl" {
 		os.Exit(runValidateBSL(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "gateway" {
+		os.Exit(runGateway(os.Args[2:], os.Stderr))
 	}
 
 	opts, showVersion := parseFlags()

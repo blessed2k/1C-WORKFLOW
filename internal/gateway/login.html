@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход в 1С через шлюз MCP</title>
+<style>
+  body { font-family: system-ui, "Segoe UI", sans-serif; background: #f4f4f4; margin: 0; }
+  main { max-width: 360px; margin: 10vh auto; background: #fff; padding: 28px 32px; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { color: #444; font-size: 14px; line-height: 1.4; }
+  label { display: block; font-size: 14px; margin: 14px 0 4px; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 15px; border: 1px solid #bbb; border-radius: 4px; }
+  button { margin-top: 20px; width: 100%; padding: 10px; font-size: 15px; border: 0; border-radius: 4px; background: #1f6feb; color: #fff; cursor: pointer; }
+  .error { background: #fdecea; color: #8a1c13; padding: 10px; border-radius: 4px; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Вход в 1С</h1>
+  {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+  {{if .Request}}
+  <p>{{if .Client}}«{{.Client}}» просит{{else}}Claude просит{{end}} доступ к данным 1С от вашего имени. Войдите своим пользователем 1С: через Claude будет видно то же, что вы видите в программе.</p>
+  <form method="post" action="{{.Action}}">
+    <input type="hidden" name="request" value="{{.Request}}">
+    <label for="username">Пользователь 1С</label>
+    <input type="text" id="username" name="username" value="{{.Username}}" autocomplete="username" required autofocus>
+    <label for="password">Пароль</label>
+    <input type="password" id="password" name="password" autocomplete="current-password">
+    <button type="submit">Войти</button>
+  </form>
+  {{if .ReturnLocal}}<p>После входа браузер вернётся в Claude на этом компьютере.</p>{{else if .ReturnTo}}<p>После входа браузер вернётся на {{.ReturnTo}}. Если этот адрес вам незнаком, не входите.</p>{{end}}
+  <script>document.querySelector("form").addEventListener("submit",function(){var b=document.querySelector("button");b.disabled=true;b.textContent="Проверяем вход в 1С…";});</script>
+  {{end}}
+</main>
+</body>
+</html>

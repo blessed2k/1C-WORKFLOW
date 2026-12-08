@@ -158,7 +158,7 @@ type objectExistsOutput struct {
 	Exists  bool     `json:"exists"`
 	Object  string   `json:"object" jsonschema:"the type.name that was looked up"`
 	Similar []string `json:"similar,omitempty" jsonschema:"objects of the same type with a similar name, when there is no exact match"`
-	Count   int      `json:"count" jsonschema:"objects of this type in the configuration"`
+	Count   int      `json:"count" jsonschema:"how many objects of this metadata type the configuration declares (for Document: document kinds), not records in the base"`
 }
 
 // filterTree narrows a metadata tree by type and name substring. The unfiltered
@@ -347,6 +347,15 @@ func newServer(opts options) *mcp.Server {
 // The lifecycle newServer → Connect → ss.Wait() is untouched: this only adds
 // the release step at the end of it.
 func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
+	return newServerWithLive(opts, liveStateFromOptions, nil)
+}
+
+// newServerWithLive is newServerWithCloser whose live bases newLive builds and
+// whose platform syntax index is idx (nil: the one opts names). The gateway
+// builds a server per user in one process: each gets a registry whose connector
+// calls are signed for that user, and all share one index, so the corpus is
+// parsed once (gateway.go). newLive is called only in live mode.
+func newServerWithLive(opts options, newLive func(options) *liveState, idx *syntax.Index) (*mcp.Server, io.Closer) {
 	impl := &mcp.Implementation{Name: serverName, Version: version}
 
 	// The write profile is a server of its own: no dump, no index, no read tools
@@ -381,9 +390,11 @@ func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
 	// builds it from the user's platform); a missing or broken file is visible
 	// only through idx.Err(), which the tools that need the corpus ask when they
 	// are called. The server starts without it.
-	syntaxPath := opts.syntaxIndexPath()
-	warnMissingSyntaxIndex(syntaxPath)
-	idx := syntax.NewLazy(syntaxPath)
+	if idx == nil {
+		syntaxPath := opts.syntaxIndexPath()
+		warnMissingSyntaxIndex(syntaxPath)
+		idx = syntax.NewLazy(syntaxPath)
+	}
 
 	// Indexed-MCP facade (internal/app): its own workspace/project registry,
 	// independent of the offline dump / live base selection above, so it is
@@ -412,7 +423,7 @@ func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
 
 	// Live mode: a single --base and/or a --bases file (multi-base, switchable).
 	if opts.baseURL != "" || opts.basesFile != "" {
-		ls := liveStateFromOptions(opts)
+		ls := newLive(opts)
 		server := mcp.NewServer(impl, &mcp.ServerOptions{
 			CompletionHandler: completionHandler(ls.source),
 		})
@@ -585,7 +596,7 @@ func registerCoreTools(server *mcp.Server, describe func() (string, string), inf
 const (
 	configurationInfoDescription = "Returns the configuration's name, synonym, vendor, version and per-type object counts. Use it to get your bearings in an unfamiliar configuration, or to confirm the right export is active."
 	metadataTreeDescription      = "Configuration objects grouped by type (Catalog, Document, CommonModule, ...). Use it to find the exact name of an object you know approximately; narrow it with type= and like=, a full tree runs to hundreds of thousands of characters. For a yes/no question call object_exists."
-	objectExistsDescription      = "Whether an object of this type and name is in the active configuration, with near matches when it is not. Use it for the yes/no question instead of the metadata tree."
+	objectExistsDescription      = "Whether an object of this type and name is in the active configuration, with near matches when it is not. Use it for the yes/no question instead of the metadata tree. count is the number of objects of this type in the configuration (document kinds for Document), not records in the base."
 	objectStructureDescription   = "Attributes (with types), tabular sections, forms and commands of one object (type=Catalog name=Контрагенты), from the export or the live base. parts=forms (or attributes, tabular, commands, other) returns one section. Use it when you need an object's fields; when the index is available, get_object adds subscriptions, jobs and rights, and context_pack adds modules and usages."
 )
 

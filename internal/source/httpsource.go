@@ -26,10 +26,13 @@ const maxResponseBytes = 128 << 20 // 128 MiB
 // source code and form layout are not available live; those methods return an
 // error pointing at offline (--dump) mode.
 type HTTPSource struct {
-	base   string
-	user   string
-	pass   string
-	client *http.Client
+	base string
+	user string
+	pass string
+	// authorize, when set, authenticates every request instead of Basic auth
+	// with user and pass: the gateway puts there a JWT signed for its user.
+	authorize func(*http.Request)
+	client    *http.Client
 }
 
 // NewHTTPSource returns a source talking to the connector at base (the published
@@ -41,6 +44,14 @@ func NewHTTPSource(base, user, pass string) *HTTPSource {
 		pass:   pass,
 		client: &http.Client{Timeout: 300 * time.Second},
 	}
+}
+
+// NewHTTPSourceAuth returns a source whose requests authorize authenticates (for
+// example with a bearer token) instead of a 1C user and password.
+func NewHTTPSourceAuth(base string, authorize func(*http.Request)) *HTTPSource {
+	s := NewHTTPSource(base, "", "")
+	s.authorize = authorize
+	return s
 }
 
 // Close implements ConfigSource.
@@ -168,7 +179,10 @@ func decodeWindows1251(s string) string {
 // asks for the error envelope and reads at most limit bytes of the answer. A non-200
 // answer comes back as a *ConnectorError together with the read body.
 func (s *HTTPSource) send(req *http.Request, limit int64) (*http.Response, []byte, error) {
-	if s.user != "" {
+	switch {
+	case s.authorize != nil:
+		s.authorize(req)
+	case s.user != "":
 		req.SetBasicAuth(s.user, s.pass)
 	}
 	req.Header.Set(errorEnvelopeHeader, "envelope")
