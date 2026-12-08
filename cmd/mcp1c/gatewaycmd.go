@@ -44,7 +44,10 @@ type gatewayConfig struct {
 	lifetime  time.Duration // of a JWT for 1C
 	allowFile string        // 1C user names allowed in, one per line
 	journal   string        // JSON lines of sign-ins and tool calls
-	opts      options       // process tunables (query timeout, syntax index)
+	// redirectURIs are the https return addresses a client may have; empty
+	// leaves the default of the authorization server.
+	redirectURIs []string
+	opts         options // process tunables (query timeout, syntax index)
 }
 
 // gatewayStateDir is the per-user directory of the gateway files.
@@ -73,6 +76,7 @@ func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
 	minutes := fs.Int("jwt-minutes", int(gateway.DefaultJWTLifetime/time.Minute), "lifetime of a JWT for 1C, minutes")
 	fs.StringVar(&c.allowFile, "allow", filepath.Join(dir, "allow.txt"), "file of 1C user names allowed to sign in, one per line")
 	fs.StringVar(&c.journal, "journal", filepath.Join(dir, "journal.jsonl"), "journal of sign-ins and tool calls (JSON lines)")
+	redirects := fs.String("redirect-uris", gateway.DefaultRedirectURI, "https return addresses a client may have, comma-separated (the loopback is admitted besides)")
 	registerLiveFlags(fs, &c.opts)
 	registerSyntaxIndexFlag(fs, &c.opts)
 	if err := fs.Parse(args); err != nil {
@@ -85,6 +89,19 @@ func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
 		return c, errors.New("-jwt-minutes: срок JWT в минутах должен быть больше нуля")
 	}
 	c.lifetime = time.Duration(*minutes) * time.Minute
+	for _, raw := range strings.Split(*redirects, ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" || u.Fragment != "" {
+			return c, fmt.Errorf("-redirect-uris: %q не адрес https", raw)
+		}
+		c.redirectURIs = append(c.redirectURIs, raw)
+	}
+	if len(c.redirectURIs) == 0 {
+		return c, errors.New("-redirect-uris: не задан ни один адрес возврата")
+	}
 	if c.loginBase == "" {
 		c.loginBase = c.base
 	}
@@ -154,6 +171,9 @@ func buildGateway(c gatewayConfig, console io.Writer) (http.Handler, io.Closer, 
 
 	resource := c.publicURL + gatewayMCPPath
 	as := gateway.NewAuthServer(c.publicURL, resource, key, allow, gatewayLoginCheck(c.loginBase, c.base, signer, console), journal)
+	if len(c.redirectURIs) > 0 {
+		as.RedirectURIs = c.redirectURIs
+	}
 	mux := http.NewServeMux()
 	as.Register(mux)
 	mux.Handle(gatewayMCPPath, gatewayMCPHandler(servers, as.Verify,

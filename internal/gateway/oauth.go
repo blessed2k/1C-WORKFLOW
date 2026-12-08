@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"mime"
 	"net"
@@ -50,6 +51,11 @@ const (
 	maxStateLen        = 512
 )
 
+// DefaultRedirectURI is the return address of Claude connectors (claude.ai
+// and the Claude apps), the one https address a client may have unless the
+// gateway is told otherwise.
+const DefaultRedirectURI = "https://claude.ai/api/mcp/auth_callback"
+
 // Errors of a sign-in check (CheckLogin).
 var (
 	// ErrBadCredentials: 1C did not accept the user name and password.
@@ -79,12 +85,19 @@ type AuthServer struct {
 	Issuer string
 	// Resource is the URL of the MCP endpoint the tokens are for.
 	Resource string
+	// RedirectURIs are the https return addresses a client may have; the
+	// loopback over http is admitted besides (native clients such as Claude
+	// Code). Registration is open to anyone, so without the list a client of
+	// another site would get the code of whoever signed in by its link.
+	RedirectURIs []string
 
 	allow     *Allowlist
 	check     CheckLogin
 	journal   *Journal
 	now       func() time.Time
-	clientKey []byte // signs client ids
+	pause     func(ctx context.Context, d time.Duration) // holds a refused sign-in back
+	clientKey []byte                                     // signs client ids
+	guard     *loginGuard                                // refused sign-ins per name
 
 	mu       sync.Mutex
 	requests map[string]*loginRequest // pending sign-ins by id
@@ -144,13 +157,17 @@ func NewAuthServer(issuer, resource string, secret []byte, allow *Allowlist, che
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte("mcp1c gateway client id"))
 	return &AuthServer{
-		Issuer:    strings.TrimRight(issuer, "/"),
-		Resource:  resource,
+		Issuer:       strings.TrimRight(issuer, "/"),
+		Resource:     resource,
+		RedirectURIs: []string{DefaultRedirectURI},
+
 		allow:     allow,
 		check:     check,
 		journal:   journal,
 		now:       time.Now,
+		pause:     sleepCtx,
 		clientKey: mac.Sum(nil),
+		guard:     newLoginGuard(),
 		requests:  make(map[string]*loginRequest),
 		codes:     make(map[string]*authCode),
 		access:    make(map[string]string),
@@ -262,8 +279,8 @@ func (s *AuthServer) serveRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, u := range in.RedirectURIs {
-		if !validRedirectURI(u) {
-			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", "a redirect_uri must be https, or http on the loopback")
+		if !s.redirectAdmitted(u) {
+			oauthError(w, http.StatusBadRequest, "invalid_redirect_uri", "a redirect_uri must be http on the loopback or one of: "+strings.Join(s.RedirectURIs, ", "))
 			return
 		}
 	}
@@ -306,6 +323,15 @@ func (s *AuthServer) client(id string) (clientInfo, bool) {
 		return clientInfo{}, false
 	}
 	return c, true
+}
+
+// redirectAdmitted tells whether the gateway sends a code to raw at all: the
+// loopback over http, or an https address of RedirectURIs.
+func (s *AuthServer) redirectAdmitted(raw string) bool {
+	if !validRedirectURI(raw) {
+		return false
+	}
+	return strings.HasPrefix(raw, "http://") || slices.Contains(s.RedirectURIs, raw)
 }
 
 // validRedirectURI admits https and plain http to the loopback only (native
@@ -372,6 +398,11 @@ func (s *AuthServer) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.page(w, http.StatusBadRequest, pageData{Error: "Адрес возврата не совпадает с зарегистрированным. Подключите шлюз в Claude заново."})
 		return
 	}
+	// A client id signed before the list of return addresses was narrowed.
+	if !s.redirectAdmitted(redirectURI) {
+		s.page(w, http.StatusBadRequest, pageData{Error: "Шлюз не возвращает вход на этот адрес. Если вы открыли страницу по присланной ссылке, не входите; если подключали шлюз в Claude сами, обратитесь к администратору 1С."})
+		return
+	}
 	var problem string
 	switch {
 	case q.Get("response_type") != "code":
@@ -415,9 +446,15 @@ func validChallenge(c string) bool {
 	return err == nil
 }
 
+// loginRefusedText is what the page says to a name outside the allowlist and
+// to a wrong password alike: the page must not tell who is on the list. The
+// journal keeps the cause.
+const loginRefusedText = "Неверное имя пользователя или пароль 1С. Если имя и пароль верны, значит, вход через шлюз вам не открыт: обратитесь к администратору 1С."
+
 // serveLogin takes the sign-in form: allowlist first (1C is not asked about a
 // user who may not come in anyway), then the password and the JWT in 1C.
 func (s *AuthServer) serveLogin(w http.ResponseWriter, r *http.Request) {
+	start := s.now()
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
 		s.page(w, http.StatusBadRequest, pageData{Error: "Форма входа не прочиталась. Начните вход заново."})
@@ -444,27 +481,54 @@ func (s *AuthServer) serveLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, ok := s.allow.Lookup(login)
+	// Tries are counted under the name as typed, or as the allowlist spells it:
+	// the name is one however it is typed on the page.
+	key := guardKey(login)
+	if ok {
+		key = guardKey(user)
+	}
+	if wait := s.guard.begin(key, start); wait > 0 {
+		s.journal.Write(Entry{Event: EventLoginDenied, User: login, Client: req.ClientName, Detail: "пауза после неудачных входов"})
+		minutes := int((wait + time.Minute - 1) / time.Minute)
+		again(http.StatusTooManyRequests, fmt.Sprintf("Слишком много неудачных попыток входа под этим именем. Подождите %d мин. и попробуйте снова.", minutes))
+		return
+	}
+	// refused answers a wrong name and a wrong password alike, no sooner than
+	// loginFailFloor after the form came. The try stays counted.
+	refused := func() {
+		s.pause(r.Context(), loginFailFloor-s.now().Sub(start))
+		again(http.StatusUnauthorized, loginRefusedText)
+	}
 	if !ok {
 		detail := "нет в списке допуска"
 		if err := s.allow.Err(); err != nil {
 			detail = err.Error()
 		}
 		s.journal.Write(Entry{Event: EventLoginDenied, User: login, Client: req.ClientName, Detail: detail})
-		again(http.StatusForbidden, "Пользователя «"+login+"» нет в списке тех, кому разрешён вход через шлюз. Проверьте, что имя написано так же, как при входе в 1С; если всё верно, обратитесь к администратору 1С.")
+		refused()
+		return
+	}
+	if !s.guard.allowCheck(start) {
+		s.guard.forgive(key)
+		s.journal.Write(Entry{Event: EventLoginDenied, User: user, Client: req.ClientName, Detail: "общий потолок проверок пароля"})
+		again(http.StatusTooManyRequests, "Сейчас слишком много попыток входа. Попробуйте через минуту.")
 		return
 	}
 	if err := s.check(r.Context(), user, password); err != nil {
 		s.journal.Write(Entry{Event: EventLoginDenied, User: user, Client: req.ClientName, Detail: err.Error()})
 		switch {
 		case errors.Is(err, ErrBadCredentials):
-			again(http.StatusUnauthorized, "Неверное имя пользователя или пароль 1С.")
+			refused()
 		case errors.Is(err, ErrNoAccess):
+			s.guard.forgive(key)
 			again(http.StatusForbidden, sentence(err.Error()))
 		default:
+			s.guard.forgive(key)
 			again(http.StatusBadGateway, "1С сейчас не отвечает. Попробуйте войти позже, а если не выйдет, напишите администратору 1С.")
 		}
 		return
 	}
+	s.guard.succeeded(key)
 
 	// The form of one page sent again by the same user (a double click: the
 	// browser drops the first answer and shows the second) gets a new code that

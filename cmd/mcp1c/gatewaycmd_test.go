@@ -156,7 +156,8 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 		{user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "не включена аутентификация токеном доступа"},
 		{user: "Без Роли", password: "верный", status: http.StatusForbidden, text: "роль MCP_ИспользованиеКоннектора"},
 		{user: "Сбой", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
-		{user: "Петров Олег", password: "верный", status: http.StatusForbidden, text: "нет в списке"},
+		// A name outside the allowlist is refused like a wrong password.
+		{user: "Петров Олег", password: "верный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль"},
 	}
 	for _, c := range cases {
 		_, err := gatewaytest.Login(ctx, public, c.user, c.password)
@@ -271,7 +272,17 @@ func TestParseGatewayFlags(t *testing.T) {
 			if c.lifetime != gateway.DefaultJWTLifetime || c.issuer != gateway.DefaultIssuer || c.audience != gateway.DefaultAudience {
 				t.Errorf("JWT settings %+v", c)
 			}
+			if len(c.redirectURIs) != 1 || c.redirectURIs[0] != "https://claude.ai/api/mcp/auth_callback" {
+				t.Errorf("return addresses %q, want the one of Claude connectors", c.redirectURIs)
+			}
 		}},
+		{name: "return addresses", args: []string{"-base", "http://1c/x", "-redirect-uris", "https://claude.ai/api/mcp/auth_callback, https://corp.example/cb"}, check: func(t *testing.T, c gatewayConfig) {
+			if len(c.redirectURIs) != 2 || c.redirectURIs[1] != "https://corp.example/cb" {
+				t.Errorf("return addresses %q", c.redirectURIs)
+			}
+		}},
+		{name: "return address not https", args: []string{"-base", "http://1c/x", "-redirect-uris", "http://corp.example/cb"}, wantErr: "-redirect-uris"},
+		{name: "no return addresses", args: []string{"-base", "http://1c/x", "-redirect-uris", " , "}, wantErr: "-redirect-uris"},
 		{name: "no base", args: nil, wantErr: "-base"},
 		{name: "JWT minutes", args: []string{"-base", "http://1c/x", "-jwt-minutes", "7"}, check: func(t *testing.T, c gatewayConfig) {
 			if c.lifetime != 7*time.Minute {

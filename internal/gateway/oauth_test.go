@@ -39,7 +39,8 @@ type authFixture struct {
 	journal  *bytes.Buffer
 	mu       sync.Mutex
 	clock    time.Time
-	checked  []string // users whose password went to 1C
+	checked  []string        // users whose password went to 1C
+	slept    []time.Duration // how long refused sign-ins were held back
 	password map[string]string
 	inCheck  func() // runs inside the password check, if set
 }
@@ -85,6 +86,11 @@ func newAuthFixture(t *testing.T, allowed ...string) *authFixture {
 	f.url = srv.URL
 	f.as = NewAuthServer(srv.URL, srv.URL+"/mcp", testSecret, allow, check, journal)
 	f.as.now = f.now
+	f.as.pause = func(_ context.Context, d time.Duration) {
+		f.mu.Lock()
+		f.slept = append(f.slept, d)
+		f.mu.Unlock()
+	}
 	f.as.Register(mux)
 	mux.Handle("/mcp", auth.RequireBearerToken(f.as.Verify, &auth.RequireBearerTokenOptions{ResourceMetadataURL: f.as.ResourceMetadataURL()})(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,8 +324,8 @@ func TestAuthServerRevokeEndsTheSignIn(t *testing.T) {
 
 func TestAuthServerAllowlist(t *testing.T) {
 	f := newAuthFixture(t, "Иванова Мария", "Петров Олег")
-	if _, err := f.login("Сидоров Иван", "любой"); !isStatus(err, http.StatusForbidden) {
-		t.Fatalf("login outside the list: %v, want 403", err)
+	if _, err := f.login("Сидоров Иван", "любой"); !isStatus(err, http.StatusUnauthorized) {
+		t.Fatalf("login outside the list: %v, want 401", err)
 	}
 	if slices.Contains(f.checkedUsers(), "Сидоров Иван") {
 		t.Error("the password of a user outside the list went to 1C")
@@ -340,7 +346,7 @@ func TestAuthServerAllowlist(t *testing.T) {
 	if _, err := f.refresh(ivanova); err == nil {
 		t.Error("removed user renewed the token")
 	}
-	if _, err := f.login("Иванова Мария", "верный"); !isStatus(err, http.StatusForbidden) {
+	if _, err := f.login("Иванова Мария", "верный"); !isStatus(err, http.StatusUnauthorized) {
 		t.Errorf("removed user signed in again: %v", err)
 	}
 	if status, user := f.mcpAs(petrov.Access); status != http.StatusOK || user != "Петров Олег" {
@@ -365,7 +371,7 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 		{name: "no token authentication in 1C", user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "Нет доступа к 1С через шлюз: в 1С у пользователя не включена аутентификация токеном доступа."},
 		{name: "1C does not answer", user: "Недоступна", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
 		{name: "empty name", user: " ", password: "верный", status: http.StatusBadRequest, text: "Введите имя пользователя 1С."},
-		{name: "name not on the list", user: "Иванова Мари", password: "верный", status: http.StatusForbidden, text: "Пользователя «Иванова Мари» нет в списке"},
+		{name: "name not on the list", user: "Иванова Мари", password: "верный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль 1С."},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -389,6 +395,228 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 	if !strings.Contains(f.journalText(), "10.0.0.5") {
 		t.Errorf("the journal lacks the cause: %s", f.journalText())
 	}
+}
+
+var errorOnPage = regexp.MustCompile(`<p class="error">([^<]*)</p>`)
+
+// TestAuthServerRefusalDoesNotTellListedNames: a name outside the allowlist
+// and a wrong password of a listed name are refused alike (status, text, the
+// time the answer is held back), so the page does not tell who is on the list.
+// The journal keeps the cause.
+func TestAuthServerRefusalDoesNotTellListedNames(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	refusal := func(user string) (int, string) {
+		t.Helper()
+		_, err := f.login(user, "неверный")
+		var he *gatewaytest.HTTPError
+		if !errors.As(err, &he) {
+			t.Fatalf("login %s: %v, want a refusal", user, err)
+		}
+		m := errorOnPage.FindStringSubmatch(he.Body)
+		if m == nil {
+			t.Fatalf("login %s: no error on the page: %s", user, he.Body)
+		}
+		return he.Status, m[1]
+	}
+	listedStatus, listedText := refusal("Иванова Мария")
+	otherStatus, otherText := refusal("Сидоров Иван")
+	if listedStatus != otherStatus || listedText != otherText {
+		t.Errorf("listed name: %d %q; name outside the list: %d %q", listedStatus, listedText, otherStatus, otherText)
+	}
+	if strings.Contains(otherText, "Сидоров") || strings.Contains(otherText, "списк") {
+		t.Errorf("the page tells the name is not on the list: %q", otherText)
+	}
+	f.mu.Lock()
+	slept := append([]time.Duration(nil), f.slept...)
+	f.mu.Unlock()
+	if len(slept) != 2 || slept[0] != loginFailFloor || slept[1] != loginFailFloor {
+		t.Errorf("refusals held back for %v, want twice %v", slept, loginFailFloor)
+	}
+	for _, cause := range []string{"неверное имя пользователя или пароль", "нет в списке допуска"} {
+		if !strings.Contains(f.journalText(), cause) {
+			t.Errorf("the journal lacks %q: %s", cause, f.journalText())
+		}
+	}
+}
+
+// TestAuthServerPausesANameAfterFailedSignIns: five refused sign-ins under one
+// name and the name is refused for 15 minutes without asking 1C, the right
+// password included. A name outside the allowlist is paused the same way, or
+// the pause would tell who is on the list.
+func TestAuthServerPausesANameAfterFailedSignIns(t *testing.T) {
+	cases := []struct {
+		name, user string
+		listed     bool
+	}{
+		{name: "listed name", user: "Иванова Мария", listed: true},
+		{name: "listed name in another case", user: "иванова мария", listed: true},
+		{name: "name outside the list", user: "Сидоров Иван"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newAuthFixture(t, "Иванова Мария")
+			for i := range 5 {
+				// The spelling varies: one name however it is typed.
+				user := c.user
+				if i%2 == 1 {
+					user = strings.ToUpper(c.user)
+				}
+				if _, err := f.login(user, "неверный"); !isStatus(err, http.StatusUnauthorized) {
+					t.Fatalf("failed sign-in %d: %v, want 401", i+1, err)
+				}
+			}
+			asked := len(f.checkedUsers())
+			_, err := f.login(c.user, "верный")
+			var he *gatewaytest.HTTPError
+			if !errors.As(err, &he) || he.Status != http.StatusTooManyRequests || !strings.Contains(he.Body, "Слишком много неудачных попыток входа") {
+				t.Fatalf("sign-in during the pause: %v, want 429 naming the pause", err)
+			}
+			if !strings.Contains(he.Body, "15 мин") {
+				t.Errorf("the page does not say how long to wait: %s", errorOnPage.FindString(he.Body))
+			}
+			if got := len(f.checkedUsers()); got != asked {
+				t.Errorf("1C was asked %d more times during the pause", got-asked)
+			}
+			if !strings.Contains(f.journalText(), "пауза после неудачных входов") {
+				t.Errorf("the pause is not in the journal: %s", f.journalText())
+			}
+
+			f.advance(15*time.Minute + time.Second)
+			_, err = f.login(c.user, "верный")
+			if c.listed && err != nil {
+				t.Errorf("after the pause the right password is refused: %v", err)
+			}
+			if !c.listed && !isStatus(err, http.StatusUnauthorized) {
+				t.Errorf("after the pause a name outside the list: %v, want 401", err)
+			}
+		})
+	}
+}
+
+// TestAuthServerSignInForgetsEarlierFailures: failures count in a row, a
+// sign-in that passed starts the count anew, and so does a quiet 15 minutes.
+func TestAuthServerSignInForgetsEarlierFailures(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	fail := func(n int) {
+		t.Helper()
+		for range n {
+			if _, err := f.login("Иванова Мария", "неверный"); !isStatus(err, http.StatusUnauthorized) {
+				t.Fatalf("failed sign-in: %v, want 401", err)
+			}
+		}
+	}
+	fail(4)
+	mustLogin(t, f, "Иванова Мария", "верный")
+	fail(4)
+	mustLogin(t, f, "Иванова Мария", "верный")
+
+	fail(4)
+	f.advance(15*time.Minute + time.Second)
+	fail(4)
+	mustLogin(t, f, "Иванова Мария", "верный")
+}
+
+// TestAuthServerCountsSignInsSentAtOnce: guesses sent at once are counted
+// before 1C answers the first of them, so a burst does not get more tries
+// than five.
+func TestAuthServerCountsSignInsSentAtOnce(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	const burst = 8
+	var mu sync.Mutex
+	inCheck, done := 0, 0
+	release := make(chan struct{})
+	f.inCheck = func() {
+		mu.Lock()
+		inCheck++
+		mu.Unlock()
+		<-release
+	}
+	statuses := make(chan int, burst)
+	for range burst {
+		go func() {
+			_, err := f.login("Иванова Мария", "неверный")
+			var he *gatewaytest.HTTPError
+			status := 0
+			if errors.As(err, &he) {
+				status = he.Status
+			}
+			mu.Lock()
+			done++
+			mu.Unlock()
+			statuses <- status
+		}()
+	}
+	// Every sign-in of the burst is either held in the check or already refused.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		settled := inCheck+done == burst
+		mu.Unlock()
+		if settled || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	paused := 0
+	for range burst {
+		if <-statuses == http.StatusTooManyRequests {
+			paused++
+		}
+	}
+	if got := len(f.checkedUsers()); got != 5 || paused != burst-5 {
+		t.Errorf("of %d sign-ins at once %d went to 1C and %d were paused; want 5 and %d", burst, got, paused, burst-5)
+	}
+}
+
+// TestAuthServerCountsOnlyWrongNamesAndPasswords: a sign-in refused for
+// another cause (1C does not answer, the user lacks token authentication) is
+// not a guess and never pauses the name.
+func TestAuthServerCountsOnlyWrongNamesAndPasswords(t *testing.T) {
+	cases := []struct {
+		user   string
+		status int
+	}{
+		{user: "Недоступна", status: http.StatusBadGateway},
+		{user: "Без Токена", status: http.StatusForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.user, func(t *testing.T) {
+			f := newAuthFixture(t, c.user)
+			for i := range 7 {
+				if _, err := f.login(c.user, "верный"); !isStatus(err, c.status) {
+					t.Fatalf("sign-in %d: %v, want %d", i+1, err, c.status)
+				}
+			}
+		})
+	}
+}
+
+// TestAuthServerCapsPasswordChecks: 1C is asked about at most 30 passwords a
+// minute, all names together; the sign-in over the cap is refused without
+// asking 1C and is not a failure of the name.
+func TestAuthServerCapsPasswordChecks(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария", "Петров Олег")
+	for i := range 30 {
+		user := "Иванова Мария"
+		if i%2 == 1 {
+			user = "Петров Олег"
+		}
+		mustLogin(t, f, user, "верный")
+	}
+	_, err := f.login("Иванова Мария", "верный")
+	var he *gatewaytest.HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusTooManyRequests || !strings.Contains(he.Body, "Сейчас слишком много попыток входа") {
+		t.Fatalf("sign-in over the cap: %v, want 429 naming the cap", err)
+	}
+	if got := len(f.checkedUsers()); got != 30 {
+		t.Errorf("1C was asked %d times, want 30", got)
+	}
+	if !strings.Contains(f.journalText(), "общий потолок проверок пароля") {
+		t.Errorf("the cap is not in the journal: %s", f.journalText())
+	}
+	f.advance(time.Minute + time.Second)
+	mustLogin(t, f, "Иванова Мария", "верный")
 }
 
 // TestAuthServerFormSentTwice: the form of one page sent twice (a double
@@ -697,6 +925,9 @@ func TestAuthServerRegisterChecksReturnAddresses(t *testing.T) {
 		{name: "https", uris: []string{"https://claude.ai/api/mcp/auth_callback"}, status: http.StatusCreated},
 		{name: "json with charset", uris: []string{"http://localhost:33418/callback"}, contentType: "application/json; charset=utf-8", status: http.StatusCreated},
 		{name: "plain http", uris: []string{"http://evil.example/cb"}, status: http.StatusBadRequest},
+		{name: "https of another site", uris: []string{"https://evil.example/cb"}, status: http.StatusBadRequest},
+		{name: "another path of claude.ai", uris: []string{"https://claude.ai/other"}, status: http.StatusBadRequest},
+		{name: "claude.ai and another site", uris: []string{"https://claude.ai/api/mcp/auth_callback", "https://evil.example/cb"}, status: http.StatusBadRequest},
 		{name: "fragment", uris: []string{"https://claude.ai/cb#frag"}, status: http.StatusBadRequest},
 		{name: "none", uris: nil, status: http.StatusBadRequest},
 		{name: "too many", uris: many, status: http.StatusBadRequest},
@@ -719,6 +950,62 @@ func TestAuthServerRegisterChecksReturnAddresses(t *testing.T) {
 				t.Errorf("status %d, want %d", resp.StatusCode, c.status)
 			}
 		})
+	}
+}
+
+// TestAuthServerAdmitsOnlyKnownReturnAddresses: the code of a sign-in goes
+// only to the return addresses the gateway is told to admit (by default the
+// one of Claude connectors) or to the loopback. Anyone can register a client,
+// and a client of another site would get the code of whoever signed in by its
+// link. A client id signed before the list was narrowed is refused as well.
+func TestAuthServerAdmitsOnlyKnownReturnAddresses(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	sum := sha256.Sum256([]byte(strings.Repeat("v", 50)))
+	authorize := func(clientID, redirect string) *http.Response {
+		t.Helper()
+		q := url.Values{
+			"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirect},
+			"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
+		}
+		resp, err := noFollow.Get(f.url + pathAuthorize + "?" + q.Encode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+	const foreign = "https://evil.example/cb"
+	earlier := f.as.clientID(clientInfo{RedirectURIs: []string{foreign}, Name: "Claude"})
+	if resp := authorize(earlier, foreign); resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Location") != "" {
+		t.Errorf("client of another site: status %d, redirect %q; want 400 and no redirect", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	claude := registerClient(t, f, "https://claude.ai/api/mcp/auth_callback")
+	if resp := authorize(claude, "https://claude.ai/api/mcp/auth_callback"); resp.StatusCode != http.StatusOK {
+		t.Errorf("client of Claude: status %d, want 200", resp.StatusCode)
+	}
+
+	// The list is the gateway's to set.
+	f.as.RedirectURIs = []string{"https://corp.example/callback"}
+	register := func(redirect string) int {
+		t.Helper()
+		resp, err := http.Post(f.url+pathRegister, "application/json", strings.NewReader(`{"redirect_uris":["`+redirect+`"]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if status := register("https://corp.example/callback"); status != http.StatusCreated {
+		t.Errorf("address of the list: status %d, want 201", status)
+	}
+	if status := register("https://claude.ai/api/mcp/auth_callback"); status != http.StatusBadRequest {
+		t.Errorf("address off the list: status %d, want 400", status)
+	}
+	if status := register(gatewaytest.RedirectURI); status != http.StatusCreated {
+		t.Errorf("loopback: status %d, want 201", status)
+	}
+	if resp := authorize(claude, "https://claude.ai/api/mcp/auth_callback"); resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("client registered before the list changed: status %d, want 400", resp.StatusCode)
 	}
 }
 
