@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,9 +44,28 @@ func fakeBasicPublication(t *testing.T, passwords map[string]string) string {
 	return srv.URL + "/hs/mcp-1c"
 }
 
-// startGatewayCommand runs what mcp1c gateway runs over fake publications and
-// returns its public URL and the path of its journal.
-func startGatewayCommand(t *testing.T, pub *fakeJWTPublication, loginBase string, allowed ...string) (string, string) {
+// consoleBuffer collects what the gateway tells its operator; handlers write
+// to it from their goroutines.
+type consoleBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *consoleBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *consoleBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// gatewayCommandConfig is the configuration of mcp1c gateway over fake
+// publications, with its files in a temporary directory.
+func gatewayCommandConfig(t *testing.T, listen, base, loginBase string, allowed ...string) gatewayConfig {
 	t.Helper()
 	dir := t.TempDir()
 	write := func(name, body string) string {
@@ -54,22 +75,30 @@ func startGatewayCommand(t *testing.T, pub *fakeJWTPublication, loginBase string
 		}
 		return p
 	}
-	srv := httptest.NewUnstartedServer(nil)
-	c := gatewayConfig{
-		listen: srv.Listener.Addr().String(), publicURL: "http://" + srv.Listener.Addr().String(),
-		base: pub.server.URL + "/hs/mcp-1c", baseName: "Тестовая база", loginBase: loginBase,
+	return gatewayConfig{
+		listen: listen, publicURL: "http://" + listen,
+		base: base, baseName: "Тестовая база", loginBase: loginBase,
 		keyFile: write("jwt.key", string(gatewayTestKey)), issuer: gateway.DefaultIssuer, audience: gateway.DefaultAudience,
 		lifetime: time.Minute, allowFile: write("allow.txt", strings.Join(allowed, "\n")),
 		journal: filepath.Join(dir, "journal.jsonl"),
 	}
-	handler, closer, err := buildGateway(c)
+}
+
+// startGatewayCommand runs what mcp1c gateway runs over fake publications and
+// returns its public URL, the path of its journal and its console.
+func startGatewayCommand(t *testing.T, pub *fakeJWTPublication, loginBase string, allowed ...string) (string, string, *consoleBuffer) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	c := gatewayCommandConfig(t, srv.Listener.Addr().String(), pub.server.URL+"/hs/mcp-1c", loginBase, allowed...)
+	console := &consoleBuffer{}
+	handler, closer, err := buildGateway(c, console)
 	if err != nil {
 		t.Fatalf("buildGateway: %v", err)
 	}
 	srv.Config.Handler = handler
 	srv.Start()
 	t.Cleanup(func() { srv.Close(); _ = closer.Close() })
-	return c.publicURL, c.journal
+	return c.publicURL, c.journal, console
 }
 
 // TestGatewayCommandSignInAndCall goes the way of Claude Code: sign-in through
@@ -83,7 +112,10 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 	pub.noToken = map[string]bool{"Без Токена": true}
 	pub.mu.Unlock()
 	loginBase := fakeBasicPublication(t, map[string]string{"Смирнова Анна": "верный", "Без Токена": "верный", "Без Роли": "верный", "Сбой": "верный"})
-	public, journalPath := startGatewayCommand(t, pub, loginBase, "Смирнова Анна", "Без Токена", "Без Роли", "Сбой")
+	public, journalPath, console := startGatewayCommand(t, pub, loginBase, "Смирнова Анна", "Без Токена", "Без Роли", "Сбой")
+	if !strings.Contains(console.String(), "в списке допуска имён: 4") {
+		t.Errorf("console does not count the allowlist: %s", console)
+	}
 
 	tok, err := gatewaytest.Login(ctx, public, "смирнова анна", "верный")
 	if err != nil {
@@ -122,9 +154,9 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 	}{
 		{user: "Смирнова Анна", password: "неверный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль"},
 		{user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "не включена аутентификация токеном доступа"},
-		{user: "Без Роли", password: "верный", status: http.StatusForbidden, text: "нет роли MCP_ИспользованиеКоннектора"},
+		{user: "Без Роли", password: "верный", status: http.StatusForbidden, text: "роль MCP_ИспользованиеКоннектора"},
 		{user: "Сбой", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
-		{user: "Петров Олег", password: "верный", status: http.StatusForbidden, text: "не разрешено"},
+		{user: "Петров Олег", password: "верный", status: http.StatusForbidden, text: "нет в списке"},
 	}
 	for _, c := range cases {
 		_, err := gatewaytest.Login(ctx, public, c.user, c.password)
@@ -133,6 +165,69 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 			t.Errorf("sign-in of %s: %v; want %d with %q", c.user, err, c.status, c.text)
 		}
 	}
+	// What the page hides from the user, the operator sees in the console.
+	if out := console.String(); !strings.Contains(out, "вход «Сбой» не прошёл") || !strings.Contains(out, loginBase) {
+		t.Errorf("console lacks the cause of the failed sign-in: %s", out)
+	}
+}
+
+// TestGatewayCommandFirstRun: what a first start without the files says.
+func TestGatewayCommandFirstRun(t *testing.T) {
+	cases := []struct {
+		name    string
+		change  func(c *gatewayConfig)
+		wantErr string
+	}{
+		{name: "no key", change: func(c *gatewayConfig) { c.keyFile += ".нет" }, wantErr: "keyInformation"},
+		{name: "no allowlist", change: func(c *gatewayConfig) { c.allowFile += ".нет" }, wantErr: "создайте его в UTF-8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := gatewayCommandConfig(t, "127.0.0.1:0", "http://127.0.0.1:9/hs/mcp-1c", "http://127.0.0.1:9/hs/mcp-1c", "Смирнова Анна")
+			tc.change(&c)
+			_, _, err := buildGateway(c, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err %v, want one about %q", err, tc.wantErr)
+			}
+		})
+	}
+	// Plain HTTP to 1C beyond this machine is named in the console.
+	c := gatewayCommandConfig(t, "127.0.0.1:0", "http://192.0.2.1/base/hs/mcp-1c", "http://192.0.2.1/base/hs/mcp-1c", "Смирнова Анна")
+	console := &consoleBuffer{}
+	_, closer, err := buildGateway(c, console)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = closer.Close()
+	if !strings.Contains(console.String(), "без TLS, пароль виден в сети") {
+		t.Errorf("console does not warn about plain HTTP: %s", console)
+	}
+}
+
+func TestProbeConnector(t *testing.T) {
+	answer := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(srv.Close)
+		return srv.URL + "/hs/mcp-1c"
+	}
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	cases := []struct {
+		name, base, want string
+	}{
+		{name: "asks for sign-in", base: answer(http.StatusUnauthorized), want: ""},
+		{name: "no connector", base: answer(http.StatusNotFound), want: "коннектора MCP по этому адресу нет"},
+		{name: "odd answer", base: answer(http.StatusInternalServerError), want: "ожидался 401"},
+		{name: "down", base: gone.URL + "/hs/mcp-1c", want: "не отвечает"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := probeConnector(context.Background(), c.base)
+			if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+				t.Errorf("probe: %q, want %q", got, c.want)
+			}
+		})
+	}
 }
 
 // TestGatewayCommandPointsClientsToSignIn: a request without a token gets 401
@@ -140,7 +235,7 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 // as the authorization server.
 func TestGatewayCommandPointsClientsToSignIn(t *testing.T) {
 	pub := newFakeJWTPublication(t)
-	public, _ := startGatewayCommand(t, pub, fakeBasicPublication(t, nil), "Смирнова Анна")
+	public, _, _ := startGatewayCommand(t, pub, fakeBasicPublication(t, nil), "Смирнова Анна")
 	resp, err := http.Post(public+gatewayMCPPath, "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)

@@ -364,7 +364,8 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 		{name: "wrong password", user: "Иванова Мария", password: "неверный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль 1С."},
 		{name: "no token authentication in 1C", user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "Нет доступа к 1С через шлюз: в 1С у пользователя не включена аутентификация токеном доступа."},
 		{name: "1C does not answer", user: "Недоступна", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
-		{name: "empty name", user: " ", password: "верный", status: http.StatusForbidden, text: "не разрешено"},
+		{name: "empty name", user: " ", password: "верный", status: http.StatusBadRequest, text: "Введите имя пользователя 1С."},
+		{name: "name not on the list", user: "Иванова Мари", password: "верный", status: http.StatusForbidden, text: "Пользователя «Иванова Мари» нет в списке"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -390,31 +391,76 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 	}
 }
 
-// TestAuthServerOneCodePerSignInPage: the form of one page sent twice at once
-// (a double click) gives one code.
-func TestAuthServerOneCodePerSignInPage(t *testing.T) {
-	f := newAuthFixture(t, "Иванова Мария")
+// TestAuthServerFormSentTwice: the form of one page sent twice (a double
+// click: the browser drops the first answer and shows the second) signs in
+// with the second answer, and only one code of the page is ever valid.
+func TestAuthServerFormSentTwice(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		t.Run(fmt.Sprint("concurrent=", concurrent), func(t *testing.T) {
+			f := newAuthFixture(t, "Иванова Мария")
+			clientID := registerClient(t, f, gatewaytest.RedirectURI)
+			verifier := strings.Repeat("v", 50)
+			request := openSignInPage(t, f, clientID, verifier)
+			if concurrent {
+				var both sync.WaitGroup
+				both.Add(2)
+				f.inCheck = func() { both.Done(); both.Wait() } // both forms are past the lookup of the page
+			}
+			submit := func() string {
+				resp, err := noFollow.PostForm(f.url+pathLogin, url.Values{"request": {request}, "username": {"Иванова Мария"}, "password": {"верный"}})
+				if err != nil {
+					return err.Error()
+				}
+				resp.Body.Close()
+				loc, _ := url.Parse(resp.Header.Get("Location"))
+				if resp.StatusCode != http.StatusFound || loc.Query().Get("code") == "" {
+					return fmt.Sprint("status ", resp.StatusCode)
+				}
+				return loc.Query().Get("code")
+			}
+			codes := make(chan string, 2)
+			if concurrent {
+				go func() { codes <- submit() }()
+				go func() { codes <- submit() }()
+			} else {
+				codes <- submit()
+				codes <- submit()
+			}
+			exchanged := 0
+			for _, code := range []string{<-codes, <-codes} {
+				_, err := gatewaytest.Token(context.Background(), f.url+pathToken, url.Values{
+					"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {gatewaytest.RedirectURI},
+					"client_id": {clientID}, "code_verifier": {verifier},
+				})
+				if err == nil {
+					exchanged++
+				}
+			}
+			if exchanged != 1 {
+				t.Errorf("codes exchanged: %d, want 1", exchanged)
+			}
+		})
+	}
+}
+
+// TestAuthServerPageOfAnotherUser: a page someone already signed in on does
+// not let another user in.
+func TestAuthServerPageOfAnotherUser(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария", "Петров Олег")
 	clientID := registerClient(t, f, gatewaytest.RedirectURI)
 	request := openSignInPage(t, f, clientID, strings.Repeat("v", 50))
-	var both sync.WaitGroup
-	both.Add(2)
-	f.inCheck = func() { both.Done(); both.Wait() } // both forms are past the lookup of the page
-	statuses := make(chan int, 2)
-	for range 2 {
-		go func() {
-			resp, err := noFollow.PostForm(f.url+pathLogin, url.Values{"request": {request}, "username": {"Иванова Мария"}, "password": {"верный"}})
-			if err != nil {
-				statuses <- 0
-				return
-			}
-			resp.Body.Close()
-			statuses <- resp.StatusCode
-		}()
-	}
-	got := []int{<-statuses, <-statuses}
-	slices.Sort(got)
-	if got[0] != http.StatusFound || got[1] != http.StatusBadRequest {
-		t.Errorf("statuses %v, want one 302 and one 400", got)
+	for _, c := range []struct {
+		user   string
+		status int
+	}{{"Иванова Мария", http.StatusFound}, {"Петров Олег", http.StatusBadRequest}} {
+		resp, err := noFollow.PostForm(f.url+pathLogin, url.Values{"request": {request}, "username": {c.user}, "password": {"верный"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != c.status {
+			t.Errorf("%s: status %d, want %d", c.user, resp.StatusCode, c.status)
+		}
 	}
 }
 
@@ -544,13 +590,53 @@ func TestAuthServerAuthorizeRefusals(t *testing.T) {
 			if c.origin == "" {
 				return
 			}
-			if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' "+c.origin) {
+			csp := resp.Header.Get("Content-Security-Policy")
+			if !strings.Contains(csp, "form-action 'self' "+c.origin) {
 				t.Errorf("CSP %q does not admit the return to %s", csp, c.origin)
 			}
-			if host := strings.TrimPrefix(c.origin, "http://"); !strings.Contains(string(page), "вернётся на "+host) {
-				t.Errorf("the page does not name the return address %s", host)
+			if !strings.Contains(csp, "script-src "+loginScriptHash) || !strings.Contains(string(page), "<script>") {
+				t.Errorf("the script of the page is not admitted by its hash: CSP %q", csp)
+			}
+			if !strings.Contains(string(page), "вернётся в Claude на этом компьютере") {
+				t.Error("the page does not say the return is to this computer")
 			}
 		})
+	}
+
+	// A return address beyond this computer is named on the page.
+	web := registerClient(t, f, "https://claude.ai/api/mcp/auth_callback")
+	q := url.Values{}
+	for k, v := range good {
+		q[k] = v
+	}
+	q.Set("client_id", web)
+	q.Set("redirect_uri", "https://claude.ai/api/mcp/auth_callback")
+	resp, err := http.Get(f.url + pathAuthorize + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(page), "вернётся на claude.ai") {
+		t.Errorf("the page does not name the return host: %s", page)
+	}
+}
+
+// TestLoginPageScriptHashMatchesThePage: the hash in the CSP is the hash of
+// the script as the browser gets it from the template.
+func TestLoginPageScriptHashMatchesThePage(t *testing.T) {
+	var buf bytes.Buffer
+	if err := loginPage.Execute(&buf, pageData{Request: "r", Action: pathLogin}); err != nil {
+		t.Fatal(err)
+	}
+	page := buf.String()
+	start, end := strings.Index(page, "<script>"), strings.Index(page, "</script>")
+	if start < 0 || end < start {
+		t.Fatalf("no script on the page: %s", page)
+	}
+	sum := sha256.Sum256([]byte(page[start+len("<script>") : end]))
+	if got := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"; got != loginScriptHash {
+		t.Errorf("hash of the rendered script %s, CSP has %s", got, loginScriptHash)
 	}
 }
 

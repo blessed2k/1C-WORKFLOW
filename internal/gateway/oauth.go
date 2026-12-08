@@ -108,6 +108,8 @@ type loginRequest struct {
 	State         string
 	CodeChallenge string
 	Expires       time.Time
+	user          string // who signed in on the page; empty while nobody did
+	codeHash      string // hash of the code the page handed out last
 }
 
 type authCode struct {
@@ -215,7 +217,7 @@ func (s *AuthServer) sameHost(h http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Host, want) {
-			http.Error(w, "unexpected Host", http.StatusMisdirectedRequest)
+			http.Error(w, "Шлюз отвечает только по адресу "+s.Issuer+": подключите его в Claude по этому адресу.", http.StatusMisdirectedRequest)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -362,7 +364,7 @@ func (s *AuthServer) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	c, ok := s.client(q.Get("client_id"))
 	if !ok {
-		s.page(w, http.StatusBadRequest, pageData{Error: "Клиент не зарегистрирован в шлюзе. Подключите шлюз в Claude заново."})
+		s.page(w, http.StatusBadRequest, pageData{Error: "Шлюз не узнаёт это подключение Claude: скорее всего, у шлюза сменился ключ. Удалите шлюз из Claude и подключите заново (в Claude Code: claude mcp remove, затем claude mcp add)."})
 		return
 	}
 	redirectURI := q.Get("redirect_uri")
@@ -437,10 +439,18 @@ func (s *AuthServer) serveLogin(w http.ResponseWriter, r *http.Request) {
 	again := func(status int, msg string) {
 		s.page(w, status, req.form(msg, login))
 	}
+	if login == "" {
+		again(http.StatusBadRequest, "Введите имя пользователя 1С.")
+		return
+	}
 	user, ok := s.allow.Lookup(login)
 	if !ok {
-		s.journal.Write(Entry{Event: EventLoginDenied, User: login, Client: req.ClientName, Detail: "нет в списке допуска"})
-		again(http.StatusForbidden, "Входить через шлюз этому пользователю не разрешено. Обратитесь к администратору 1С.")
+		detail := "нет в списке допуска"
+		if err := s.allow.Err(); err != nil {
+			detail = err.Error()
+		}
+		s.journal.Write(Entry{Event: EventLoginDenied, User: login, Client: req.ClientName, Detail: detail})
+		again(http.StatusForbidden, "Пользователя «"+login+"» нет в списке тех, кому разрешён вход через шлюз. Проверьте, что имя написано так же, как при входе в 1С; если всё верно, обратитесь к администратору 1С.")
 		return
 	}
 	if err := s.check(r.Context(), user, password); err != nil {
@@ -456,20 +466,24 @@ func (s *AuthServer) serveLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The form of one page sent again by the same user (a double click: the
+	// browser drops the first answer and shows the second) gets a new code that
+	// replaces the first one, so one code of the page is ever valid.
 	code, now := randomID(), s.now()
 	s.mu.Lock()
-	_, pending := s.requests[req.ID] // two forms of one page sent at once: one wins
-	if pending {
-		delete(s.requests, req.ID)
-		s.sweepLocked()
-		s.codes[hashToken(code)] = &authCode{
+	ok = s.requests[req.ID] == req && (req.user == "" || req.user == user)
+	if ok {
+		delete(s.codes, req.codeHash)
+		req.user, req.codeHash, req.Expires = user, hashToken(code), now.Add(codeTTL)
+		s.codes[req.codeHash] = &authCode{
 			ClientID: req.ClientID, ClientName: req.ClientName, RedirectURI: req.RedirectURI,
 			CodeChallenge: req.CodeChallenge, User: user, SignedIn: now, Expires: now.Add(codeTTL),
 		}
+		s.sweepLocked()
 	}
 	s.mu.Unlock()
-	if !pending {
-		s.page(w, http.StatusBadRequest, pageData{Error: "Этот вход уже завершён в другой вкладке. Если Claude не подключился, начните вход заново."})
+	if !ok {
+		s.page(w, http.StatusBadRequest, pageData{Error: "На этой странице уже вошёл другой пользователь. Начните вход заново из Claude."})
 		return
 	}
 	s.journal.Write(Entry{Event: EventLogin, User: user, Client: req.ClientName})
@@ -747,13 +761,25 @@ var loginHTML string
 
 var loginPage = template.Must(template.New("login").Parse(loginHTML))
 
+// loginScriptHash admits the one inline script of the sign-in page (it locks
+// the button while 1C checks the password) by its hash in the CSP.
+var loginScriptHash = func() string {
+	start, end := strings.Index(loginHTML, "<script>"), strings.Index(loginHTML, "</script>")
+	if start < 0 || end < start {
+		panic("login.html: no <script>")
+	}
+	sum := sha256.Sum256([]byte(loginHTML[start+len("<script>") : end]))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}()
+
 type pageData struct {
-	Request  string
-	Client   string
-	Username string
-	Error    string
-	Action   string
-	ReturnTo string // host the browser goes back to after the sign-in
+	Request     string
+	Client      string
+	Username    string
+	Error       string
+	Action      string
+	ReturnTo    string // host the browser goes back to after the sign-in
+	ReturnLocal bool   // ReturnTo is this computer: a native client such as Claude Code
 
 	returnURI string // the form may lead there (form-action)
 }
@@ -762,7 +788,7 @@ type pageData struct {
 func (r *loginRequest) form(msg, username string) pageData {
 	d := pageData{Request: r.ID, Client: r.ClientName, Username: username, Error: msg, returnURI: r.RedirectURI}
 	if u, err := url.Parse(r.RedirectURI); err == nil {
-		d.ReturnTo = u.Host
+		d.ReturnTo, d.ReturnLocal = u.Host, IsLoopbackHost(u.Hostname())
 	}
 	return d
 }
@@ -779,7 +805,7 @@ func (s *AuthServer) page(w http.ResponseWriter, status int, d pageData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src "+loginScriptHash+"; form-action "+formAction)
 	w.WriteHeader(status)
 	_ = loginPage.Execute(w, d)
 }

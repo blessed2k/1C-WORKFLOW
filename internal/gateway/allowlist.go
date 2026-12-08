@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Allowlist is the file of 1C user names that may use the gateway, one per
@@ -56,6 +57,13 @@ func (a *Allowlist) Lookup(login string) (string, bool) {
 	return "", false
 }
 
+// Len is the number of names in the list as read the last time.
+func (a *Allowlist) Len() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.names)
+}
+
 // Err is why the list could not be read the last time, nil if it was read.
 func (a *Allowlist) Err() error {
 	a.mu.Lock()
@@ -86,6 +94,12 @@ func (a *Allowlist) refreshLocked() error {
 		return a.lastErr
 	}
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	if !utf8.Valid(data) {
+		// A file saved in the ANSI code page reads without an error, but no
+		// Russian name in it would ever match: say so instead.
+		a.names, a.lastErr = nil, fmt.Errorf("список допуска шлюза %s не в кодировке UTF-8: пересохраните его в UTF-8", a.path)
+		return a.lastErr
+	}
 	var names []string
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {

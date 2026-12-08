@@ -29,7 +29,8 @@
     <input type="password" id="password" name="password" autocomplete="current-password">
     <button type="submit">Войти</button>
   </form>
-  {{if .ReturnTo}}<p>После входа браузер вернётся на {{.ReturnTo}}. Если этот адрес вам незнаком, не входите.</p>{{end}}
+  {{if .ReturnLocal}}<p>После входа браузер вернётся в Claude на этом компьютере.</p>{{else if .ReturnTo}}<p>После входа браузер вернётся на {{.ReturnTo}}. Если этот адрес вам незнаком, не входите.</p>{{end}}
+  <script>document.querySelector("form").addEventListener("submit",function(){var b=document.querySelector("button");b.disabled=true;b.textContent="Проверяем вход в 1С…";});</script>
   {{end}}
 </main>
 </body>

@@ -37,6 +37,9 @@ func TestAllowlistLookup(t *testing.T) {
 			t.Errorf("Lookup(%q) = %q, %v; want %q, %v", c.login, got, ok, c.want, c.ok)
 		}
 	}
+	if a.Len() != 2 {
+		t.Errorf("Len = %d, want 2", a.Len())
+	}
 
 	// A change of the file is seen without a restart.
 	if err := os.WriteFile(path, []byte("Петров Олег\n"), 0o600); err != nil {
@@ -62,6 +65,19 @@ func TestAllowlistLookup(t *testing.T) {
 	}
 	if _, err := NewAllowlist(path); err == nil {
 		t.Error("NewAllowlist of a missing file did not fail")
+	}
+}
+
+// TestAllowlistNotUTF8: a list saved in the ANSI code page would let nobody
+// in without a word; it is refused with the reason instead.
+func TestAllowlistNotUTF8(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "allow.txt")
+	cp1251 := []byte{0xC8, 0xE2, 0xE0, 0xED, 0xEE, 0xE2, 0xE0, '\r', '\n'} // «Иванова» in windows-1251
+	if err := os.WriteFile(path, cp1251, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewAllowlist(path); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Errorf("NewAllowlist of a windows-1251 file: %v, want an error about UTF-8", err)
 	}
 }
 
