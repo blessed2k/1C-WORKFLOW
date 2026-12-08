@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/blessed2k/1C-WORKFLOW/internal/gateway"
+	"github.com/blessed2k/1C-WORKFLOW/internal/source"
+)
+
+// gatewayMCPPath is where the gateway serves MCP.
+const gatewayMCPPath = "/mcp"
+
+// gatewayDefaultListen is the address of the gateway unless told otherwise:
+// the loopback only, stage 1 of TL-000476.
+const gatewayDefaultListen = "127.0.0.1:8787"
+
+// gatewayConfig is what mcp1c gateway runs with.
+type gatewayConfig struct {
+	listen    string // host:port to listen on
+	publicURL string // base URL clients see; the MCP endpoint is publicURL + /mcp
+	base      string // connector URL in the publication with JWT authentication
+	baseName  string // name of the base in list_bases and answers
+	loginBase string // connector URL where the password is checked with Basic auth
+	keyFile   string // keyInformation string of default.vrd
+	issuer    string
+	audience  string
+	lifetime  time.Duration // of a JWT for 1C
+	allowFile string        // 1C user names allowed in, one per line
+	journal   string        // JSON lines of sign-ins and tool calls
+	opts      options       // process tunables (query timeout, syntax index)
+}
+
+// gatewayStateDir is the per-user directory of the gateway files.
+func gatewayStateDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".mcp1c-gateway"
+	}
+	return filepath.Join(home, ".mcp1c-gateway")
+}
+
+// parseGatewayFlags reads the flags of mcp1c gateway.
+func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
+	var c gatewayConfig
+	dir := gatewayStateDir()
+	fs := flag.NewFlagSet("mcp1c gateway", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&c.listen, "listen", gatewayDefaultListen, "address to listen on (host:port)")
+	fs.StringVar(&c.publicURL, "public-url", "", "base URL clients reach the gateway at (default: http://<listen>)")
+	fs.StringVar(&c.base, "base", envOr("MCP_1C_GATEWAY_BASE", ""), "connector URL in the 1C publication with JWT authentication (…/hs/mcp-1c)")
+	fs.StringVar(&c.baseName, "base-name", "1С", "name of the base shown to the user")
+	fs.StringVar(&c.loginBase, "login-base", "", "connector URL where the password is checked with Basic auth (default: -base)")
+	fs.StringVar(&c.keyFile, "jwt-key", filepath.Join(dir, "jwt-hs256.key"), "file with the keyInformation string of default.vrd")
+	fs.StringVar(&c.issuer, "jwt-issuer", gateway.DefaultIssuer, "issuer name of default.vrd")
+	fs.StringVar(&c.audience, "jwt-audience", gateway.DefaultAudience, "accessTokenRecepientName of default.vrd")
+	fs.DurationVar(&c.lifetime, "jwt-lifetime", gateway.DefaultJWTLifetime, "lifetime of a JWT for 1C")
+	fs.StringVar(&c.allowFile, "allow", filepath.Join(dir, "allow.txt"), "file of 1C user names allowed to sign in, one per line")
+	fs.StringVar(&c.journal, "journal", filepath.Join(dir, "journal.jsonl"), "journal of sign-ins and tool calls (JSON lines)")
+	registerLiveFlags(fs, &c.opts)
+	registerSyntaxIndexFlag(fs, &c.opts)
+	if err := fs.Parse(args); err != nil {
+		return c, err
+	}
+	if strings.TrimSpace(c.base) == "" {
+		return c, errors.New("не задан -base: URL коннектора в публикации 1С с входом по JWT")
+	}
+	if c.loginBase == "" {
+		c.loginBase = c.base
+	}
+	if c.publicURL == "" {
+		c.publicURL = "http://" + c.listen
+	}
+	c.publicURL = strings.TrimRight(c.publicURL, "/")
+	if err := checkGatewayExposure(c.listen, c.publicURL); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// checkGatewayExposure refuses to hand out tokens over plain HTTP beyond the
+// loopback: stage 1 listens on localhost, and TLS comes with stage 2.
+func checkGatewayExposure(listen, publicURL string) error {
+	u, err := url.Parse(publicURL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("-public-url %q не адрес", publicURL)
+	}
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("-listen %q: %v", listen, err)
+	}
+	if u.Scheme == "http" && (!isLoopbackHost(host) || !isLoopbackHost(u.Hostname())) {
+		return errors.New("шлюз по http слушает только localhost: пароли и токены по сети без TLS не передаются")
+	}
+	return nil
+}
+
+func isLoopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// buildGateway assembles the gateway: the MCP endpoint behind the token check
+// and the authorization server around it.
+func buildGateway(c gatewayConfig) (http.Handler, io.Closer, error) {
+	key, err := gateway.LoadKeyFile(c.keyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	signer, err := gateway.NewSigner(key, c.issuer, c.audience, c.lifetime)
+	if err != nil {
+		return nil, nil, err
+	}
+	allow, err := gateway.NewAllowlist(c.allowFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	journal, journalFile, err := gateway.OpenJournal(c.journal)
+	if err != nil {
+		return nil, nil, err
+	}
+	servers := newGatewayServers(c.opts, baseConfig{Name: c.baseName, URL: c.base}, signer)
+	servers.journal = journal
+
+	resource := c.publicURL + gatewayMCPPath
+	as := gateway.NewAuthServer(c.publicURL, resource, allow, gatewayLoginCheck(c.loginBase, c.base, signer), journal)
+	mux := http.NewServeMux()
+	as.Register(mux)
+	mux.Handle(gatewayMCPPath, gatewayMCPHandler(servers, as.Verify,
+		&auth.RequireBearerTokenOptions{ResourceMetadataURL: as.ResourceMetadataURL()}))
+	return mux, closeAll{servers, journalFile}, nil
+}
+
+type closeAll []io.Closer
+
+func (c closeAll) Close() error {
+	var errs []error
+	for _, x := range c {
+		errs = append(errs, x.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// gatewayLoginCheck checks a sign-in: the password with one Basic call of
+// /configuration on loginBase, then that 1C accepts the JWT of the user on
+// base, so that a user without token authentication learns it at the sign-in
+// and not at the first tool call. The password is used for that one call.
+func gatewayLoginCheck(loginBase, base string, signer *gateway.Signer) gateway.CheckLogin {
+	return func(ctx context.Context, user, password string) error {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, err := source.NewHTTPSource(loginBase, user, password).ConfigurationInfo(ctx); err != nil {
+			var ce *source.ConnectorError
+			switch {
+			case errors.As(err, &ce) && ce.Status == http.StatusUnauthorized:
+				return gateway.ErrBadCredentials
+			case errors.As(err, &ce) && ce.Status == http.StatusForbidden:
+				return fmt.Errorf("%w: нужен профиль «(км) Доступ к ИИ»", gateway.ErrNoAccess)
+			}
+			return fmt.Errorf("1С не ответила на проверку пароля: %v", err)
+		}
+		if _, err := source.NewHTTPSourceAuth(base, signer.Authorize(user)).ConfigurationInfo(ctx); err != nil {
+			var ce *source.ConnectorError
+			if errors.As(err, &ce) && strings.Contains(ce.Message, "Идентификация пользователя") {
+				return errors.New("в 1С у пользователя не включена аутентификация токеном доступа: попросите администратора 1С включить её")
+			}
+			return fmt.Errorf("1С не приняла вход шлюза от имени пользователя: %v", err)
+		}
+		return nil
+	}
+}
+
+// journalTools records every tool call of user in the journal: tool, its
+// arguments (the query text among them) and whether it failed.
+func journalTools(journal *gateway.Journal, user string) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			call, ok := req.(*mcp.CallToolRequest)
+			if method != "tools/call" || !ok || call.Params == nil {
+				return res, err
+			}
+			detail := "ok"
+			if r, isResult := res.(*mcp.CallToolResult); err != nil || (isResult && r != nil && r.IsError) {
+				detail = "error"
+			}
+			journal.Write(gateway.Entry{Event: gateway.EventToolCall, User: user, Tool: call.Params.Name, Args: call.Params.Arguments, Detail: detail})
+			return res, err
+		}
+	}
+}
+
+// runGateway is mcp1c gateway: it serves until interrupted.
+func runGateway(args []string, stderr io.Writer) int {
+	c, err := parseGatewayFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp1c gateway: %v\n", err)
+		return 2
+	}
+	handler, closer, err := buildGateway(c)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp1c gateway: %v\n", err)
+		return 1
+	}
+	defer closer.Close()
+
+	srv := &http.Server{Addr: c.listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	fmt.Fprintf(stderr, "mcp1c gateway: MCP на %s%s, база %s (%s)\n", c.publicURL, gatewayMCPPath, c.baseName, c.base)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(stderr, "mcp1c gateway: %v\n", err)
+		return 1
+	}
+	return 0
+}

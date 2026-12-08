@@ -31,6 +31,9 @@ type fakeJWTPublication struct {
 	subs   []string // sub of every accepted request, in order
 	denied int
 	basic  int // requests that carried Basic auth
+	// noToken are users 1C does not know as token users: refused with 500, as
+	// 1C refuses a user without token authentication.
+	noToken map[string]bool
 }
 
 func newFakeJWTPublication(t *testing.T) *fakeJWTPublication {
@@ -53,8 +56,15 @@ func newFakeJWTPublication(t *testing.T) *fakeJWTPublication {
 		}
 		sub, _ := claims["sub"].(string)
 		p.mu.Lock()
-		p.subs = append(p.subs, sub)
+		refused := p.noToken[sub]
+		if !refused {
+			p.subs = append(p.subs, sub)
+		}
 		p.mu.Unlock()
+		if refused {
+			http.Error(w, "Идентификация пользователя в информационной базе не выполнена.", http.StatusInternalServerError)
+			return
+		}
 		switch r.URL.Path {
 		case "/hs/mcp-1c/configuration":
 			_ = json.NewEncoder(w).Encode(map[string]any{"name": "Бухгалтерия", "synonym": "Бухгалтерия"})

@@ -32,6 +32,8 @@ type gatewayServers struct {
 	signer *gateway.Signer
 	// idx is the platform syntax index all users' servers share.
 	idx *syntax.Index
+	// journal, when set, records every tool call of every user.
+	journal *gateway.Journal
 
 	mu      sync.Mutex
 	servers map[string]*mcp.Server
@@ -67,6 +69,9 @@ func (g *gatewayServers) forUser(user string) *mcp.Server {
 		return s
 	}
 	server, closer := newServerWithLive(g.opts, func(options) *liveState { return g.liveState(user) }, g.idx)
+	if g.journal != nil {
+		server.AddReceivingMiddleware(journalTools(g.journal, user))
+	}
 	g.servers[user] = server
 	g.closers = append(g.closers, closer)
 	return server
