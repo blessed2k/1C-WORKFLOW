@@ -357,6 +357,10 @@ tunables процесса:
   real-dump тестов перехватчиков проведения (формат — в «Команды»)
 - `ONEC_REAL_DUMP`, `ONEC_REAL_FORM`, `ONEC_REAL_OBJECT`, `ONEC_FIND`, `ONEC_HBK` — легаси-тесты
   `internal/source` на реальных данных, независимый от `ONEC_DUMP` набор
+- `MCP_1C_GATEWAY_IT_BASE`, `MCP_1C_GATEWAY_IT_KEY`, `MCP_1C_GATEWAY_IT_USER`,
+  `MCP_1C_GATEWAY_IT_USER_NO_TOKEN`: шлюз против настоящей публикации 1С с входом по JWT
+  (`cmd/mcp1c/gateway_live_test.go`): URL коннектора публикации, файл ключа подписи, пользователь
+  с входом по токену и, по желанию, пользователь без него
 
 ## Тесты
 

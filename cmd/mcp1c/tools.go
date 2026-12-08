@@ -347,6 +347,13 @@ func newServer(opts options) *mcp.Server {
 // The lifecycle newServer → Connect → ss.Wait() is untouched: this only adds
 // the release step at the end of it.
 func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
+	return newServerWithLive(opts, liveStateFromOptions)
+}
+
+// newServerWithLive is newServerWithCloser whose live bases newLive builds: the
+// gateway hands every user a registry whose connector calls are signed for that
+// user (gateway.go). newLive is called only in live mode.
+func newServerWithLive(opts options, newLive func(options) *liveState) (*mcp.Server, io.Closer) {
 	impl := &mcp.Implementation{Name: serverName, Version: version}
 
 	// The write profile is a server of its own: no dump, no index, no read tools
@@ -412,7 +419,7 @@ func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
 
 	// Live mode: a single --base and/or a --bases file (multi-base, switchable).
 	if opts.baseURL != "" || opts.basesFile != "" {
-		ls := liveStateFromOptions(opts)
+		ls := newLive(opts)
 		server := mcp.NewServer(impl, &mcp.ServerOptions{
 			CompletionHandler: completionHandler(ls.source),
 		})

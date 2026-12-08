@@ -32,6 +32,9 @@ type liveState struct {
 	order   []string
 	current *source.HTTPSource
 	name    string
+	// connect opens a base; nil means Basic auth with the user and password of
+	// its entry. The gateway signs every call for its user instead (gateway.go).
+	connect func(baseConfig) *source.HTTPSource
 }
 
 func newLiveState() *liveState {
@@ -73,9 +76,17 @@ func (l *liveState) setBase(name string) (baseConfig, error) {
 	if !ok {
 		return baseConfig{}, fmt.Errorf("base %q is not configured (see list_bases)", name)
 	}
-	l.current = source.NewHTTPSource(b.URL, b.User, b.Password)
+	l.current = l.open(b)
 	l.name = name
 	return b, nil
+}
+
+// open returns the connector client of base b.
+func (l *liveState) open(b baseConfig) *source.HTTPSource {
+	if l.connect != nil {
+		return l.connect(b)
+	}
+	return source.NewHTTPSource(b.URL, b.User, b.Password)
 }
 
 func (l *liveState) firstName() string {
@@ -157,7 +168,7 @@ func (l *liveState) liveFor(name string) (source.LiveSource, error) {
 	if !ok {
 		return nil, fmt.Errorf("base %q is not configured; configured bases: %s", name, strings.Join(l.names0(), ", "))
 	}
-	return source.NewHTTPSource(b.URL, b.User, b.Password), nil
+	return l.open(b), nil
 }
 
 // names0 is names() without locking, for callers that already hold the lock.
