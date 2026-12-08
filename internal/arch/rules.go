@@ -51,11 +51,12 @@ var поверхностьStoreВResolve = map[string]bool{
 // расширений) тоже зовёт resolve.DeriveIntercepts и стоит над ним.
 var надResolve = []string{"internal/app", "internal/index", "internal/retrieve", "internal/effective"}
 
-// новыеПакеты — индексное ядро. Ему нельзя опираться на старый слой.
+// новыеПакеты — индексное ядро и новый код вне его (internal/gateway, шлюз
+// HTTP-режима). Им нельзя опираться на старый слой.
 var новыеПакеты = []string{
 	"internal/domain", "internal/store", "internal/parse", "internal/resolve",
 	"internal/index", "internal/app", "internal/retrieve", "internal/workspace",
-	"internal/graphweb", "internal/effective",
+	"internal/graphweb", "internal/effective", "internal/gateway",
 }
 
 // старыйСлой — пакеты, существовавшие до индексного ядра. internal/syntax в

@@ -347,13 +347,15 @@ func newServer(opts options) *mcp.Server {
 // The lifecycle newServer → Connect → ss.Wait() is untouched: this only adds
 // the release step at the end of it.
 func newServerWithCloser(opts options) (*mcp.Server, io.Closer) {
-	return newServerWithLive(opts, liveStateFromOptions)
+	return newServerWithLive(opts, liveStateFromOptions, nil)
 }
 
-// newServerWithLive is newServerWithCloser whose live bases newLive builds: the
-// gateway hands every user a registry whose connector calls are signed for that
-// user (gateway.go). newLive is called only in live mode.
-func newServerWithLive(opts options, newLive func(options) *liveState) (*mcp.Server, io.Closer) {
+// newServerWithLive is newServerWithCloser whose live bases newLive builds and
+// whose platform syntax index is idx (nil: the one opts names). The gateway
+// builds a server per user in one process: each gets a registry whose connector
+// calls are signed for that user, and all share one index, so the corpus is
+// parsed once (gateway.go). newLive is called only in live mode.
+func newServerWithLive(opts options, newLive func(options) *liveState, idx *syntax.Index) (*mcp.Server, io.Closer) {
 	impl := &mcp.Implementation{Name: serverName, Version: version}
 
 	// The write profile is a server of its own: no dump, no index, no read tools
@@ -388,9 +390,11 @@ func newServerWithLive(opts options, newLive func(options) *liveState) (*mcp.Ser
 	// builds it from the user's platform); a missing or broken file is visible
 	// only through idx.Err(), which the tools that need the corpus ask when they
 	// are called. The server starts without it.
-	syntaxPath := opts.syntaxIndexPath()
-	warnMissingSyntaxIndex(syntaxPath)
-	idx := syntax.NewLazy(syntaxPath)
+	if idx == nil {
+		syntaxPath := opts.syntaxIndexPath()
+		warnMissingSyntaxIndex(syntaxPath)
+		idx = syntax.NewLazy(syntaxPath)
+	}
 
 	// Indexed-MCP facade (internal/app): its own workspace/project registry,
 	// independent of the offline dump / live base selection above, so it is

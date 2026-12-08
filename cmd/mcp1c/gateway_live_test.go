@@ -39,18 +39,18 @@ func TestGatewayLiveJWTPublication(t *testing.T) {
 	if noToken != "" {
 		users["t-no-token"] = noToken
 	}
-	url := startGateway(t, base, signer, staticVerifier(users))
+	url := startGateway(t, options{}, base, signer, staticVerifier(users))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	cs := connectGateway(t, ctx, url, "t-user")
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_configuration_info", Arguments: map[string]any{}})
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_metadata_tree", Arguments: map[string]any{}})
 	if err != nil {
 		t.Fatalf("call as %s: %v", user, err)
 	}
 	if res.IsError {
-		t.Fatalf("get_configuration_info as %s failed: %s", user, contentText(res))
+		t.Fatalf("get_metadata_tree as %s failed: %s", user, contentText(res))
 	}
 	t.Logf("as %s: %.200s", user, contentText(res))
 
@@ -58,7 +58,7 @@ func TestGatewayLiveJWTPublication(t *testing.T) {
 		return
 	}
 	cs = connectGateway(t, ctx, url, "t-no-token")
-	res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_configuration_info", Arguments: map[string]any{}})
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_metadata_tree", Arguments: map[string]any{}})
 	if err != nil {
 		t.Fatalf("call as %s: %v", noToken, err)
 	}

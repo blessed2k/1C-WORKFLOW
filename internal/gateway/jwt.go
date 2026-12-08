@@ -38,6 +38,10 @@ const (
 	DefaultAudience = "mcp-1c"
 )
 
+// DefaultJWTLifetime is how long a token for 1C lives unless told otherwise:
+// minutes, since a fresh one is signed for every call anyway.
+const DefaultJWTLifetime = 5 * time.Minute
+
 // clockSkew backdates nbf, so that a 1C server whose clock runs a little behind
 // the gateway does not refuse a token that is not valid "yet".
 const clockSkew = 60 * time.Second

@@ -13,6 +13,7 @@ import (
 
 	"github.com/blessed2k/1C-WORKFLOW/internal/gateway"
 	"github.com/blessed2k/1C-WORKFLOW/internal/source"
+	"github.com/blessed2k/1C-WORKFLOW/internal/syntax"
 )
 
 // gatewaySessionTimeout closes an MCP session nobody has used for this long. A
@@ -29,6 +30,8 @@ type gatewayServers struct {
 	opts   options
 	base   baseConfig
 	signer *gateway.Signer
+	// idx is the platform syntax index all users' servers share.
+	idx *syntax.Index
 
 	mu      sync.Mutex
 	servers map[string]*mcp.Server
@@ -37,15 +40,23 @@ type gatewayServers struct {
 
 // newGatewayServers prepares the servers of base (name and URL of the connector
 // in the JWT publication; user and password are ignored). opts carries the
-// process tunables; the base and the index settings in it are overridden: the
-// gateway serves live data only.
+// process tunables; what would let a call bypass the JWT is overridden: the
+// base, the bases file and the credentials, the index (live data only) and the
+// tools profile, which is core as in 1c-live (the write profile would build a
+// server of its own on the bases file, with no JWT).
 func newGatewayServers(opts options, base baseConfig, signer *gateway.Signer) *gatewayServers {
 	base.User, base.Password = "", ""
 	opts.baseURL = base.URL
 	opts.basesFile = ""
 	opts.user, opts.password = "", ""
 	opts.projectsRoot = ""
-	return &gatewayServers{opts: opts, base: base, signer: signer, servers: make(map[string]*mcp.Server)}
+	opts.toolsProfile = profileCore
+	syntaxPath := opts.syntaxIndexPath()
+	warnMissingSyntaxIndex(syntaxPath)
+	return &gatewayServers{
+		opts: opts, base: base, signer: signer, idx: syntax.NewLazy(syntaxPath),
+		servers: make(map[string]*mcp.Server),
+	}
 }
 
 // forUser returns the server of the 1C user named user, building it on first use.
@@ -55,7 +66,7 @@ func (g *gatewayServers) forUser(user string) *mcp.Server {
 	if s, ok := g.servers[user]; ok {
 		return s
 	}
-	server, closer := newServerWithLive(g.opts, func(options) *liveState { return g.liveState(user) })
+	server, closer := newServerWithLive(g.opts, func(options) *liveState { return g.liveState(user) }, g.idx)
 	g.servers[user] = server
 	g.closers = append(g.closers, closer)
 	return server
@@ -69,10 +80,7 @@ func (g *gatewayServers) liveState(user string) *liveState {
 		return source.NewHTTPSourceAuth(b.URL, g.signer.Authorize(user))
 	}
 	ls.add(g.base)
-	if _, err := ls.setBase(g.base.Name); err != nil {
-		// Unreachable: the base was added the line above.
-		panic(err)
-	}
+	_, _ = ls.setBase(g.base.Name) // the base was added the line above
 	return ls
 }
 
@@ -82,10 +90,14 @@ func (g *gatewayServers) liveState(user string) *liveState {
 // this is a second lock, not the first.
 func (g *gatewayServers) serverFor(r *http.Request) *mcp.Server {
 	info := auth.TokenInfoFromContext(r.Context())
-	if info == nil || strings.TrimSpace(info.UserID) == "" {
+	if info == nil {
 		return nil
 	}
-	return g.forUser(info.UserID)
+	user := strings.TrimSpace(info.UserID)
+	if user == "" {
+		return nil
+	}
+	return g.forUser(user)
 }
 
 // Close releases what the users' servers opened.
