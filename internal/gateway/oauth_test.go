@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,9 @@ import (
 
 	"github.com/blessed2k/1C-WORKFLOW/internal/gateway/gatewaytest"
 )
+
+// testSecret signs client ids in the tests.
+var testSecret = []byte(strings.Repeat("k", MinKeyBytes))
 
 // authFixture is an authorization server over a fake 1C (passwords below)
 // with a protected endpoint /mcp that answers with the user of the token.
@@ -36,6 +41,7 @@ type authFixture struct {
 	clock    time.Time
 	checked  []string // users whose password went to 1C
 	password map[string]string
+	inCheck  func() // runs inside the password check, if set
 }
 
 func newAuthFixture(t *testing.T, allowed ...string) *authFixture {
@@ -44,8 +50,10 @@ func newAuthFixture(t *testing.T, allowed ...string) *authFixture {
 		// The clock starts now: the bearer middleware of go-sdk checks the expiry
 		// against the wall clock as well.
 		t: t, clock: time.Now(), journal: &bytes.Buffer{},
-		allow:    filepath.Join(t.TempDir(), "allow.txt"),
-		password: map[string]string{"Иванова Мария": "верный", "Петров Олег": "верный", "Без Токена": "верный"},
+		allow: filepath.Join(t.TempDir(), "allow.txt"),
+		password: map[string]string{
+			"Иванова Мария": "верный", "Петров Олег": "верный", "Без Токена": "верный", "Недоступна": "верный",
+		},
 	}
 	f.writeAllow(allowed...)
 	allow, err := NewAllowlist(f.allow)
@@ -56,11 +64,16 @@ func newAuthFixture(t *testing.T, allowed ...string) *authFixture {
 		f.mu.Lock()
 		f.checked = append(f.checked, user)
 		f.mu.Unlock()
-		if f.password[user] != password {
-			return ErrBadCredentials
+		if f.inCheck != nil {
+			f.inCheck()
 		}
-		if user == "Без Токена" {
-			return errors.New("в 1С у пользователя не включена аутентификация токеном доступа")
+		switch {
+		case f.password[user] != password:
+			return ErrBadCredentials
+		case user == "Без Токена":
+			return fmt.Errorf("%w: в 1С у пользователя не включена аутентификация токеном доступа", ErrNoAccess)
+		case user == "Недоступна":
+			return errors.New("1С не ответила на проверку пароля: dial tcp 10.0.0.5:80: connection refused")
 		}
 		return nil
 	}
@@ -70,7 +83,7 @@ func newAuthFixture(t *testing.T, allowed ...string) *authFixture {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	f.url = srv.URL
-	f.as = NewAuthServer(srv.URL, srv.URL+"/mcp", allow, check, journal)
+	f.as = NewAuthServer(srv.URL, srv.URL+"/mcp", testSecret, allow, check, journal)
 	f.as.now = f.now
 	f.as.Register(mux)
 	mux.Handle("/mcp", auth.RequireBearerToken(f.as.Verify, &auth.RequireBearerTokenOptions{ResourceMetadataURL: f.as.ResourceMetadataURL()})(
@@ -212,17 +225,6 @@ func TestAuthServerLifetimes(t *testing.T) {
 func TestAuthServerRefreshRotates(t *testing.T) {
 	f := newAuthFixture(t, "Иванова Мария")
 	tok := mustLogin(t, f, "Иванова Мария", "верный")
-	other := tok
-	other.ClientID = "чужой клиент"
-	if _, err := f.refresh(other); err == nil {
-		t.Fatal("refresh token of one client renewed for another")
-	}
-	// The refresh token died on the failed try as well: a stolen one is spent.
-	if _, err := f.refresh(tok); err == nil {
-		t.Fatal("refresh token works after a try by another client")
-	}
-
-	tok = mustLogin(t, f, "Иванова Мария", "верный")
 	next, err := f.refresh(tok)
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
@@ -230,11 +232,56 @@ func TestAuthServerRefreshRotates(t *testing.T) {
 	if next.Access == tok.Access || next.Refresh == tok.Refresh {
 		t.Error("refresh handed out the same tokens")
 	}
-	if _, err := f.refresh(tok); err == nil {
-		t.Error("used refresh token renewed again")
+	// One live work token per sign-in: renewals do not pile tokens up.
+	if status, _ := f.mcpAs(tok.Access); status != http.StatusUnauthorized {
+		t.Errorf("previous work token: status %d, want 401", status)
 	}
 	if status, user := f.mcpAs(next.Access); status != http.StatusOK || user != "Иванова Мария" {
 		t.Errorf("renewed work token: %d %q", status, user)
+	}
+}
+
+// TestAuthServerTokenReuseRevokesTheSignIn: a token that comes back after it
+// was spent was copied; the sign-in it belongs to ends for both holders.
+func TestAuthServerTokenReuseRevokesTheSignIn(t *testing.T) {
+	cases := []struct {
+		name string
+		// misuse spends tok the wrong way and returns the tokens the client holds then
+		misuse func(t *testing.T, f *authFixture, tok gatewaytest.Tokens) gatewaytest.Tokens
+	}{
+		{name: "old refresh token", misuse: func(t *testing.T, f *authFixture, tok gatewaytest.Tokens) gatewaytest.Tokens {
+			next, err := f.refresh(tok)
+			if err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			if _, err := f.refresh(tok); err == nil {
+				t.Fatal("spent refresh token renewed again")
+			}
+			return next
+		}},
+		{name: "refresh by another client", misuse: func(t *testing.T, f *authFixture, tok gatewaytest.Tokens) gatewaytest.Tokens {
+			other := tok
+			other.ClientID = "чужой клиент"
+			if _, err := f.refresh(other); err == nil {
+				t.Fatal("refresh token of one client renewed for another")
+			}
+			return tok
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newAuthFixture(t, "Иванова Мария")
+			held := c.misuse(t, f, mustLogin(t, f, "Иванова Мария", "верный"))
+			if status, _ := f.mcpAs(held.Access); status != http.StatusUnauthorized {
+				t.Errorf("work token after the reuse: status %d, want 401", status)
+			}
+			if _, err := f.refresh(held); err == nil {
+				t.Error("refresh token after the reuse renewed")
+			}
+			if !strings.Contains(f.journalText(), `"event":"access_denied"`) {
+				t.Errorf("reuse is not in the journal: %s", f.journalText())
+			}
+		})
 	}
 }
 
@@ -274,7 +321,7 @@ func TestAuthServerAllowlist(t *testing.T) {
 	if _, err := f.login("Сидоров Иван", "любой"); !isStatus(err, http.StatusForbidden) {
 		t.Fatalf("login outside the list: %v, want 403", err)
 	}
-	if contains(f.checkedUsers(), "Сидоров Иван") {
+	if slices.Contains(f.checkedUsers(), "Сидоров Иван") {
 		t.Error("the password of a user outside the list went to 1C")
 	}
 	if !strings.Contains(f.journalText(), `"event":"login_denied"`) {
@@ -286,6 +333,9 @@ func TestAuthServerAllowlist(t *testing.T) {
 	f.writeAllow("Петров Олег")
 	if status, _ := f.mcpAs(ivanova.Access); status != http.StatusUnauthorized {
 		t.Errorf("removed user: status %d, want 401", status)
+	}
+	if !strings.Contains(f.journalText(), `"event":"access_denied","user":"Иванова Мария"`) {
+		t.Errorf("refusal of the removed user is not in the journal: %s", f.journalText())
 	}
 	if _, err := f.refresh(ivanova); err == nil {
 		t.Error("removed user renewed the token")
@@ -312,12 +362,13 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 		text                 string
 	}{
 		{name: "wrong password", user: "Иванова Мария", password: "неверный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль 1С."},
-		{name: "no token authentication in 1C", user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "аутентификация токеном доступа"},
+		{name: "no token authentication in 1C", user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "Нет доступа к 1С через шлюз: в 1С у пользователя не включена аутентификация токеном доступа."},
+		{name: "1C does not answer", user: "Недоступна", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
 		{name: "empty name", user: " ", password: "верный", status: http.StatusForbidden, text: "не разрешено"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := newAuthFixture(t, "Иванова Мария", "Без Токена")
+			f := newAuthFixture(t, "Иванова Мария", "Без Токена", "Недоступна")
 			_, err := f.login(c.user, c.password)
 			var he *gatewaytest.HTTPError
 			if !errors.As(err, &he) || he.Status != c.status || !strings.Contains(he.Body, c.text) {
@@ -326,7 +377,117 @@ func TestAuthServerSignInRefusals(t *testing.T) {
 			if !strings.Contains(he.Body, `name="request"`) {
 				t.Error("the form is not offered again")
 			}
+			if strings.Contains(he.Body, "10.0.0.5") {
+				t.Error("the page shows the address of 1C")
+			}
 		})
+	}
+	// What the page hides, the journal keeps.
+	f := newAuthFixture(t, "Недоступна")
+	_, _ = f.login("Недоступна", "верный")
+	if !strings.Contains(f.journalText(), "10.0.0.5") {
+		t.Errorf("the journal lacks the cause: %s", f.journalText())
+	}
+}
+
+// TestAuthServerOneCodePerSignInPage: the form of one page sent twice at once
+// (a double click) gives one code.
+func TestAuthServerOneCodePerSignInPage(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	clientID := registerClient(t, f, gatewaytest.RedirectURI)
+	request := openSignInPage(t, f, clientID, strings.Repeat("v", 50))
+	var both sync.WaitGroup
+	both.Add(2)
+	f.inCheck = func() { both.Done(); both.Wait() } // both forms are past the lookup of the page
+	statuses := make(chan int, 2)
+	for range 2 {
+		go func() {
+			resp, err := noFollow.PostForm(f.url+pathLogin, url.Values{"request": {request}, "username": {"Иванова Мария"}, "password": {"верный"}})
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	got := []int{<-statuses, <-statuses}
+	slices.Sort(got)
+	if got[0] != http.StatusFound || got[1] != http.StatusBadRequest {
+		t.Errorf("statuses %v, want one 302 and one 400", got)
+	}
+}
+
+// TestAuthServerCapsPendingSignIns: sign-in pages nobody finishes do not grow
+// without end; they expire and make room.
+func TestAuthServerCapsPendingSignIns(t *testing.T) {
+	f := newAuthFixture(t, "Иванова Мария")
+	clientID := registerClient(t, f, gatewaytest.RedirectURI)
+	f.as.mu.Lock()
+	for i := range maxPendingLogins {
+		id := fmt.Sprint("pending-", i)
+		f.as.requests[id] = &loginRequest{ID: id, Expires: f.now().Add(loginRequestTTL)}
+	}
+	f.as.mu.Unlock()
+	if status := authorizeStatus(t, f, clientID); status != http.StatusServiceUnavailable {
+		t.Fatalf("over the cap: status %d, want 503", status)
+	}
+	f.advance(loginRequestTTL + time.Second)
+	if status := authorizeStatus(t, f, clientID); status != http.StatusOK {
+		t.Fatalf("after the pending ones expired: status %d, want 200", status)
+	}
+}
+
+func authorizeStatus(t *testing.T, f *authFixture, clientID string) int {
+	t.Helper()
+	sum := sha256.Sum256([]byte(strings.Repeat("v", 50)))
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {gatewaytest.RedirectURI},
+		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"},
+	}
+	resp, err := http.Get(f.url + pathAuthorize + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestAuthServerClientIDSurvivesRestart: Claude keeps its client id; a gateway
+// restarted with the same key knows it, a forged or foreign one is refused.
+func TestAuthServerClientIDSurvivesRestart(t *testing.T) {
+	f := newAuthFixture(t)
+	id := registerClient(t, f, gatewaytest.RedirectURI)
+	restarted := NewAuthServer(f.url, f.url+"/mcp", testSecret, nil, nil, nil)
+	if c, ok := restarted.client(id); !ok || len(c.RedirectURIs) != 1 || c.RedirectURIs[0] != gatewaytest.RedirectURI {
+		t.Fatalf("restarted gateway: %+v, %v", c, ok)
+	}
+	foreign := NewAuthServer(f.url, f.url+"/mcp", []byte(strings.Repeat("x", MinKeyBytes)), nil, nil, nil)
+	if _, ok := foreign.client(id); ok {
+		t.Error("client id signed with another key accepted")
+	}
+	_, sig, _ := strings.Cut(id, ".")
+	forged := base64.RawURLEncoding.EncodeToString([]byte(`{"r":["https://evil.example/cb"]}`)) + "." + sig
+	if _, ok := restarted.client(forged); ok {
+		t.Error("client id with a changed return address accepted")
+	}
+}
+
+// TestAuthServerAnswersOnlyItsHost: a request under another host name (DNS
+// rebinding of a hostile page to the loopback) gets nothing.
+func TestAuthServerAnswersOnlyItsHost(t *testing.T) {
+	f := newAuthFixture(t)
+	for _, path := range []string{pathASMetadata, PathProtectedResource} {
+		req, _ := http.NewRequest(http.MethodGet, f.url+path, nil)
+		req.Host = "evil.example"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMisdirectedRequest {
+			t.Errorf("%s under another host: status %d, want 421", path, resp.StatusCode)
+		}
 	}
 }
 
@@ -340,18 +501,22 @@ func TestAuthServerAuthorizeRefusals(t *testing.T) {
 		"state": {"s"}, "resource": {f.url + "/mcp/"},
 	}
 	cases := []struct {
-		name     string
-		change   map[string]string
-		status   int    // page status, or 302
-		errParam string // error of the redirect
+		name   string
+		change map[string]string
+		status int
+		origin string // for a page with the form: the return origin form-action admits
 	}{
-		{name: "valid", status: http.StatusOK},
+		{name: "valid", status: http.StatusOK, origin: "http://127.0.0.1:9"},
+		{name: "loopback on another port", change: map[string]string{"redirect_uri": "http://127.0.0.1:5555/callback"}, status: http.StatusOK, origin: "http://127.0.0.1:5555"},
 		{name: "unknown client", change: map[string]string{"client_id": "нет"}, status: http.StatusBadRequest},
 		{name: "foreign return address", change: map[string]string{"redirect_uri": "https://evil.example/cb"}, status: http.StatusBadRequest},
-		{name: "no PKCE", change: map[string]string{"code_challenge": ""}, status: http.StatusFound, errParam: "invalid_request"},
-		{name: "plain PKCE", change: map[string]string{"code_challenge_method": "plain"}, status: http.StatusFound, errParam: "invalid_request"},
-		{name: "token response", change: map[string]string{"response_type": "token"}, status: http.StatusFound, errParam: "unsupported_response_type"},
-		{name: "another resource", change: map[string]string{"resource": "https://other.example/mcp"}, status: http.StatusFound, errParam: "invalid_target"},
+		{name: "loopback on another path", change: map[string]string{"redirect_uri": "http://127.0.0.1:9/other"}, status: http.StatusBadRequest},
+		{name: "no PKCE", change: map[string]string{"code_challenge": ""}, status: http.StatusBadRequest},
+		{name: "short PKCE challenge", change: map[string]string{"code_challenge": "abc"}, status: http.StatusBadRequest},
+		{name: "plain PKCE", change: map[string]string{"code_challenge_method": "plain"}, status: http.StatusBadRequest},
+		{name: "token response", change: map[string]string{"response_type": "token"}, status: http.StatusBadRequest},
+		{name: "another resource", change: map[string]string{"resource": "https://other.example/mcp"}, status: http.StatusBadRequest},
+		{name: "long state", change: map[string]string{"state": strings.Repeat("s", maxStateLen+1)}, status: http.StatusBadRequest},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -366,15 +531,24 @@ func TestAuthServerAuthorizeRefusals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			page, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode != c.status {
-				t.Fatalf("status %d, want %d", resp.StatusCode, c.status)
+				t.Fatalf("status %d, want %d: %s", resp.StatusCode, c.status, page)
 			}
-			if c.errParam != "" {
-				loc, _ := url.Parse(resp.Header.Get("Location"))
-				if !strings.HasPrefix(loc.String(), gatewaytest.RedirectURI) || loc.Query().Get("error") != c.errParam || loc.Query().Get("state") != "s" {
-					t.Errorf("redirect %s, want error %s to the client with the state", loc, c.errParam)
-				}
+			// Nothing goes to the return address but a code: with open
+			// registration an error redirect is an open redirect.
+			if loc := resp.Header.Get("Location"); loc != "" {
+				t.Errorf("redirect to %s", loc)
+			}
+			if c.origin == "" {
+				return
+			}
+			if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' "+c.origin) {
+				t.Errorf("CSP %q does not admit the return to %s", csp, c.origin)
+			}
+			if host := strings.TrimPrefix(c.origin, "http://"); !strings.Contains(string(page), "вернётся на "+host) {
+				t.Errorf("the page does not name the return address %s", host)
 			}
 		})
 	}
@@ -385,60 +559,80 @@ func TestAuthServerCodeExchangeRefusals(t *testing.T) {
 	clientID := registerClient(t, f, gatewaytest.RedirectURI)
 	verifier := strings.Repeat("v", 50)
 	code := authorizeAndSignIn(t, f, clientID, verifier)
-	exchange := func(code, redirect, verifier string) error {
-		_, err := gatewaytest.Token(context.Background(), f.url+pathToken, url.Values{
+	exchange := func(code, redirect, verifier string) (gatewaytest.Tokens, error) {
+		return gatewaytest.Token(context.Background(), f.url+pathToken, url.Values{
 			"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redirect},
 			"client_id": {clientID}, "code_verifier": {verifier},
 		})
-		return err
 	}
-	if err := exchange(code, gatewaytest.RedirectURI, strings.Repeat("w", 50)); !isStatus(err, http.StatusBadRequest) {
+	if _, err := exchange(code, gatewaytest.RedirectURI, strings.Repeat("w", 50)); !isStatus(err, http.StatusBadRequest) {
 		t.Fatalf("wrong verifier: %v", err)
 	}
-	if err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
+	if _, err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
 		t.Fatal("a code was exchanged after a failed try")
 	}
 
 	code = authorizeAndSignIn(t, f, clientID, verifier)
-	if err := exchange(code, "http://127.0.0.1:9/other", verifier); err == nil {
+	if _, err := exchange(code, "http://127.0.0.1:9/other", verifier); err == nil {
 		t.Fatal("code exchanged for another return address")
 	}
 	code = authorizeAndSignIn(t, f, clientID, verifier)
 	f.advance(codeTTL + time.Second)
-	if err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
+	if _, err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
 		t.Fatal("stale code exchanged")
 	}
 	code = authorizeAndSignIn(t, f, clientID, verifier)
-	if err := exchange(code, gatewaytest.RedirectURI, verifier); err != nil {
+	tok, err := exchange(code, gatewaytest.RedirectURI, verifier)
+	if err != nil {
 		t.Fatalf("valid exchange: %v", err)
 	}
-	if err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
+	if _, err := exchange(code, gatewaytest.RedirectURI, verifier); err == nil {
 		t.Fatal("code exchanged twice")
+	}
+	// The second try means the code was copied: the sign-in made of it ends.
+	if status, _ := f.mcpAs(tok.Access); status != http.StatusUnauthorized {
+		t.Errorf("work token of a code used twice: status %d, want 401", status)
 	}
 }
 
 func TestAuthServerRegisterChecksReturnAddresses(t *testing.T) {
 	f := newAuthFixture(t)
+	many := []string{}
+	for i := range maxRedirectURIs + 1 {
+		many = append(many, fmt.Sprintf("http://localhost:%d/callback", 30000+i))
+	}
 	cases := []struct {
-		uris   []string
-		status int
+		name        string
+		uris        []string
+		contentType string
+		status      int
 	}{
-		{uris: []string{"http://localhost:33418/callback"}, status: http.StatusCreated},
-		{uris: []string{"https://claude.ai/api/mcp/auth_callback"}, status: http.StatusCreated},
-		{uris: []string{"http://evil.example/cb"}, status: http.StatusBadRequest},
-		{uris: []string{"https://claude.ai/cb#frag"}, status: http.StatusBadRequest},
-		{uris: nil, status: http.StatusBadRequest},
+		{name: "loopback", uris: []string{"http://localhost:33418/callback"}, status: http.StatusCreated},
+		{name: "https", uris: []string{"https://claude.ai/api/mcp/auth_callback"}, status: http.StatusCreated},
+		{name: "json with charset", uris: []string{"http://localhost:33418/callback"}, contentType: "application/json; charset=utf-8", status: http.StatusCreated},
+		{name: "plain http", uris: []string{"http://evil.example/cb"}, status: http.StatusBadRequest},
+		{name: "fragment", uris: []string{"https://claude.ai/cb#frag"}, status: http.StatusBadRequest},
+		{name: "none", uris: nil, status: http.StatusBadRequest},
+		{name: "too many", uris: many, status: http.StatusBadRequest},
+		{name: "too long", uris: []string{"https://claude.ai/" + strings.Repeat("a", maxRedirectURILen)}, status: http.StatusBadRequest},
+		{name: "not JSON by type (a form of another site)", uris: []string{"http://localhost:33418/callback"}, contentType: "text/plain", status: http.StatusBadRequest},
 	}
 	for _, c := range cases {
-		body, _ := json.Marshal(map[string]any{"redirect_uris": c.uris})
-		resp, err := http.Post(f.url+pathRegister, "application/json", bytes.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != c.status {
-			t.Errorf("register %v: status %d, want %d", c.uris, resp.StatusCode, c.status)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{"redirect_uris": c.uris})
+			contentType := c.contentType
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			resp, err := http.Post(f.url+pathRegister, contentType, bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != c.status {
+				t.Errorf("status %d, want %d", resp.StatusCode, c.status)
+			}
+		})
 	}
 }
 
@@ -491,8 +685,8 @@ func registerClient(t *testing.T, f *authFixture, redirect string) string {
 	return out.ClientID
 }
 
-// authorizeAndSignIn runs the browser part for Иванова and returns the code.
-func authorizeAndSignIn(t *testing.T, f *authFixture, clientID, verifier string) string {
+// openSignInPage opens the sign-in page and returns the id of its request.
+func openSignInPage(t *testing.T, f *authFixture, clientID, verifier string) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(verifier))
 	q := url.Values{
@@ -509,7 +703,14 @@ func authorizeAndSignIn(t *testing.T, f *authFixture, clientID, verifier string)
 	if m == nil {
 		t.Fatalf("no form: %s", page)
 	}
-	resp, err = noFollow.PostForm(f.url+pathLogin, url.Values{"request": {string(m[1])}, "username": {"Иванова Мария"}, "password": {"верный"}})
+	return string(m[1])
+}
+
+// authorizeAndSignIn runs the browser part for Иванова and returns the code.
+func authorizeAndSignIn(t *testing.T, f *authFixture, clientID, verifier string) string {
+	t.Helper()
+	request := openSignInPage(t, f, clientID, verifier)
+	resp, err := noFollow.PostForm(f.url+pathLogin, url.Values{"request": {request}, "username": {"Иванова Мария"}, "password": {"верный"}})
 	if err != nil {
 		t.Fatal(err)
 	}

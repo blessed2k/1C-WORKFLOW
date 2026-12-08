@@ -12,7 +12,7 @@ import (
 
 func TestAllowlistLookup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "allow.txt")
-	body := "\xEF\xBB\xBF# кто ходит через шлюз\r\nШихалиев Тимур\r\n\r\n  Иванова Мария  \n#Петров Олег\n"
+	body := "\xEF\xBB\xBF# кто ходит через шлюз\r\nСмирнова Анна\r\n\r\n  Иванова Мария  \n#Петров Олег\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -24,12 +24,12 @@ func TestAllowlistLookup(t *testing.T) {
 		login, want string
 		ok          bool
 	}{
-		{login: "Шихалиев Тимур", want: "Шихалиев Тимур", ok: true},
-		{login: "шихалиев тимур", want: "Шихалиев Тимур", ok: true},
+		{login: "Смирнова Анна", want: "Смирнова Анна", ok: true},
+		{login: "смирнова анна", want: "Смирнова Анна", ok: true},
 		{login: " Иванова Мария ", want: "Иванова Мария", ok: true},
 		{login: "Петров Олег", ok: false}, // commented out
 		{login: "", ok: false},
-		{login: "Шихалиев", ok: false},
+		{login: "Смирнова", ok: false},
 	}
 	for _, c := range cases {
 		got, ok := a.Lookup(c.login)
@@ -46,7 +46,7 @@ func TestAllowlistLookup(t *testing.T) {
 	if err := os.Chtimes(path, later, later); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := a.Lookup("Шихалиев Тимур"); ok {
+	if _, ok := a.Lookup("Смирнова Анна"); ok {
 		t.Error("removed name still let in")
 	}
 	if got, ok := a.Lookup("петров олег"); !ok || got != "Петров Олег" {
@@ -70,8 +70,8 @@ func TestJournalCutsLongArguments(t *testing.T) {
 	j := NewJournal(&buf)
 	query := strings.Repeat("ВЫБРАТЬ 1 ", maxJournalArgs)
 	args, _ := json.Marshal(map[string]string{"query": query})
-	j.Write(Entry{Event: EventToolCall, User: "Шихалиев Тимур", Tool: "execute_query", Args: args})
-	j.Write(Entry{Event: EventToolCall, User: "Шихалиев Тимур", Tool: "get_metadata_tree", Args: json.RawMessage(`{}`)})
+	j.Write(Entry{Event: EventToolCall, User: "Смирнова Анна", Tool: "execute_query", Args: args})
+	j.Write(Entry{Event: EventToolCall, User: "Смирнова Анна", Tool: "get_metadata_tree", Args: json.RawMessage(`{}`)})
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 2 {
@@ -82,7 +82,7 @@ func TestJournalCutsLongArguments(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
 			t.Fatalf("line %d is not JSON: %v", i, err)
 		}
-		if e.Time.IsZero() || e.User != "Шихалиев Тимур" {
+		if e.Time.IsZero() || e.User != "Смирнова Анна" {
 			t.Errorf("line %d: %+v", i, e)
 		}
 	}

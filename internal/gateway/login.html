@@ -29,6 +29,7 @@
     <input type="password" id="password" name="password" autocomplete="current-password">
     <button type="submit">Войти</button>
   </form>
+  {{if .ReturnTo}}<p>После входа браузер вернётся на {{.ReturnTo}}. Если этот адрес вам незнаком, не входите.</p>{{end}}
   {{end}}
 </main>
 </body>

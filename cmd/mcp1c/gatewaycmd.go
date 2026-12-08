@@ -68,7 +68,7 @@ func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
 	fs.StringVar(&c.keyFile, "jwt-key", filepath.Join(dir, "jwt-hs256.key"), "file with the keyInformation string of default.vrd")
 	fs.StringVar(&c.issuer, "jwt-issuer", gateway.DefaultIssuer, "issuer name of default.vrd")
 	fs.StringVar(&c.audience, "jwt-audience", gateway.DefaultAudience, "accessTokenRecepientName of default.vrd")
-	fs.DurationVar(&c.lifetime, "jwt-lifetime", gateway.DefaultJWTLifetime, "lifetime of a JWT for 1C")
+	minutes := fs.Int("jwt-minutes", int(gateway.DefaultJWTLifetime/time.Minute), "lifetime of a JWT for 1C, minutes")
 	fs.StringVar(&c.allowFile, "allow", filepath.Join(dir, "allow.txt"), "file of 1C user names allowed to sign in, one per line")
 	fs.StringVar(&c.journal, "journal", filepath.Join(dir, "journal.jsonl"), "journal of sign-ins and tool calls (JSON lines)")
 	registerLiveFlags(fs, &c.opts)
@@ -79,6 +79,10 @@ func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
 	if strings.TrimSpace(c.base) == "" {
 		return c, errors.New("не задан -base: URL коннектора в публикации 1С с входом по JWT")
 	}
+	if *minutes <= 0 {
+		return c, errors.New("-jwt-minutes: срок JWT в минутах должен быть больше нуля")
+	}
+	c.lifetime = time.Duration(*minutes) * time.Minute
 	if c.loginBase == "" {
 		c.loginBase = c.base
 	}
@@ -92,29 +96,23 @@ func parseGatewayFlags(args []string, stderr io.Writer) (gatewayConfig, error) {
 	return c, nil
 }
 
-// checkGatewayExposure refuses to hand out tokens over plain HTTP beyond the
-// loopback: stage 1 listens on localhost, and TLS comes with stage 2.
+// checkGatewayExposure keeps the gateway on the loopback: it serves plain
+// HTTP, and passwords and tokens do not cross the network without TLS. Stage 1
+// of TL-000476 runs on one machine; an https public URL means a TLS front on
+// that machine.
 func checkGatewayExposure(listen, publicURL string) error {
 	u, err := url.Parse(publicURL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("-public-url %q не адрес", publicURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("-public-url %q не адрес http или https", publicURL)
 	}
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {
 		return fmt.Errorf("-listen %q: %v", listen, err)
 	}
-	if u.Scheme == "http" && (!isLoopbackHost(host) || !isLoopbackHost(u.Hostname())) {
-		return errors.New("шлюз по http слушает только localhost: пароли и токены по сети без TLS не передаются")
+	if !gateway.IsLoopbackHost(host) || (u.Scheme == "http" && !gateway.IsLoopbackHost(u.Hostname())) {
+		return errors.New("шлюз слушает только localhost: пароли и токены по сети без TLS не передаются")
 	}
 	return nil
-}
-
-func isLoopbackHost(h string) bool {
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
 }
 
 // buildGateway assembles the gateway: the MCP endpoint behind the token check
@@ -140,7 +138,7 @@ func buildGateway(c gatewayConfig) (http.Handler, io.Closer, error) {
 	servers.journal = journal
 
 	resource := c.publicURL + gatewayMCPPath
-	as := gateway.NewAuthServer(c.publicURL, resource, allow, gatewayLoginCheck(c.loginBase, c.base, signer), journal)
+	as := gateway.NewAuthServer(c.publicURL, resource, key, allow, gatewayLoginCheck(c.loginBase, c.base, signer), journal)
 	mux := http.NewServeMux()
 	as.Register(mux)
 	mux.Handle(gatewayMCPPath, gatewayMCPHandler(servers, as.Verify,
@@ -162,6 +160,8 @@ func (c closeAll) Close() error {
 // /configuration on loginBase, then that 1C accepts the JWT of the user on
 // base, so that a user without token authentication learns it at the sign-in
 // and not at the first tool call. The password is used for that one call.
+// Errors other than the user's own (1C down, a wrong key) go to the journal
+// with the address of 1C; the user is told that 1C does not answer.
 func gatewayLoginCheck(loginBase, base string, signer *gateway.Signer) gateway.CheckLogin {
 	return func(ctx context.Context, user, password string) error {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -172,14 +172,14 @@ func gatewayLoginCheck(loginBase, base string, signer *gateway.Signer) gateway.C
 			case errors.As(err, &ce) && ce.Status == http.StatusUnauthorized:
 				return gateway.ErrBadCredentials
 			case errors.As(err, &ce) && ce.Status == http.StatusForbidden:
-				return fmt.Errorf("%w: нужен профиль «(км) Доступ к ИИ»", gateway.ErrNoAccess)
+				return fmt.Errorf("%w: у пользователя нет роли MCP_ИспользованиеКоннектора, попросите администратора 1С её выдать", gateway.ErrNoAccess)
 			}
 			return fmt.Errorf("1С не ответила на проверку пароля: %v", err)
 		}
 		if _, err := source.NewHTTPSourceAuth(base, signer.Authorize(user)).ConfigurationInfo(ctx); err != nil {
 			var ce *source.ConnectorError
 			if errors.As(err, &ce) && strings.Contains(ce.Message, "Идентификация пользователя") {
-				return errors.New("в 1С у пользователя не включена аутентификация токеном доступа: попросите администратора 1С включить её")
+				return fmt.Errorf("%w: в 1С у пользователя не включена аутентификация токеном доступа, попросите администратора 1С её включить", gateway.ErrNoAccess)
 			}
 			return fmt.Errorf("1С не приняла вход шлюза от имени пользователя: %v", err)
 		}

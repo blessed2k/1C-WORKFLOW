@@ -20,17 +20,23 @@ import (
 )
 
 // fakeBasicPublication plays the publication where the gateway checks the
-// password: Basic auth against passwords (1C user name -> password).
+// password: Basic auth against passwords (1C user name -> password). «Без Роли»
+// gets 403 as a user without the connector role, «Сбой» an error of 1C.
 func fakeBasicPublication(t *testing.T, passwords map[string]string) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
-		if !ok || passwords[user] == "" || passwords[user] != pass {
+		switch {
+		case !ok || passwords[user] == "" || passwords[user] != pass:
 			w.Header().Set("WWW-Authenticate", `Basic realm="1C:Enterprise 8.3"`)
 			w.WriteHeader(http.StatusUnauthorized)
-			return
+		case user == "Без Роли":
+			w.WriteHeader(http.StatusForbidden)
+		case user == "Сбой":
+			http.Error(w, "внутренняя ошибка сервера 1С", http.StatusInternalServerError)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "Бухгалтерия"})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"name": "Бухгалтерия"})
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL + "/hs/mcp-1c"
@@ -76,16 +82,16 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 	pub.mu.Lock()
 	pub.noToken = map[string]bool{"Без Токена": true}
 	pub.mu.Unlock()
-	loginBase := fakeBasicPublication(t, map[string]string{"Шихалиев Тимур": "верный", "Без Токена": "верный"})
-	public, journalPath := startGatewayCommand(t, pub, loginBase, "Шихалиев Тимур", "Без Токена")
+	loginBase := fakeBasicPublication(t, map[string]string{"Смирнова Анна": "верный", "Без Токена": "верный", "Без Роли": "верный", "Сбой": "верный"})
+	public, journalPath := startGatewayCommand(t, pub, loginBase, "Смирнова Анна", "Без Токена", "Без Роли", "Сбой")
 
-	tok, err := gatewaytest.Login(ctx, public, "шихалиев тимур", "верный")
+	tok, err := gatewaytest.Login(ctx, public, "смирнова анна", "верный")
 	if err != nil {
 		t.Fatalf("sign-in: %v", err)
 	}
 	cs := connectGateway(t, ctx, public+gatewayMCPPath, tok.Access)
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_metadata_tree", Arguments: map[string]any{}})
-	if err != nil || res.IsError || !strings.Contains(contentText(res), "Склады для Шихалиев Тимур") {
+	if err != nil || res.IsError || !strings.Contains(contentText(res), "Склады для Смирнова Анна") {
 		t.Fatalf("call: %v %s", err, contentText(res))
 	}
 
@@ -99,8 +105,8 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &e); err != nil {
 			t.Fatalf("journal line %q: %v", line, err)
 		}
-		sawLogin = sawLogin || (e.Event == gateway.EventLogin && e.User == "Шихалиев Тимур")
-		sawCall = sawCall || (e.Event == gateway.EventToolCall && e.User == "Шихалиев Тимур" && e.Tool == "get_metadata_tree" && e.Detail == "ok")
+		sawLogin = sawLogin || (e.Event == gateway.EventLogin && e.User == "Смирнова Анна")
+		sawCall = sawCall || (e.Event == gateway.EventToolCall && e.User == "Смирнова Анна" && e.Tool == "get_metadata_tree" && e.Detail == "ok")
 	}
 	if !sawLogin || !sawCall {
 		t.Errorf("journal lacks the sign-in or the call:\n%s", journal)
@@ -114,8 +120,10 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 		status         int
 		text           string
 	}{
-		{user: "Шихалиев Тимур", password: "неверный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль"},
+		{user: "Смирнова Анна", password: "неверный", status: http.StatusUnauthorized, text: "Неверное имя пользователя или пароль"},
 		{user: "Без Токена", password: "верный", status: http.StatusForbidden, text: "не включена аутентификация токеном доступа"},
+		{user: "Без Роли", password: "верный", status: http.StatusForbidden, text: "нет роли MCP_ИспользованиеКоннектора"},
+		{user: "Сбой", password: "верный", status: http.StatusBadGateway, text: "1С сейчас не отвечает"},
 		{user: "Петров Олег", password: "верный", status: http.StatusForbidden, text: "не разрешено"},
 	}
 	for _, c := range cases {
@@ -132,7 +140,7 @@ func TestGatewayCommandSignInAndCall(t *testing.T) {
 // as the authorization server.
 func TestGatewayCommandPointsClientsToSignIn(t *testing.T) {
 	pub := newFakeJWTPublication(t)
-	public, _ := startGatewayCommand(t, pub, fakeBasicPublication(t, nil), "Шихалиев Тимур")
+	public, _ := startGatewayCommand(t, pub, fakeBasicPublication(t, nil), "Смирнова Анна")
 	resp, err := http.Post(public+gatewayMCPPath, "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -170,8 +178,21 @@ func TestParseGatewayFlags(t *testing.T) {
 			}
 		}},
 		{name: "no base", args: nil, wantErr: "-base"},
+		{name: "JWT minutes", args: []string{"-base", "http://1c/x", "-jwt-minutes", "7"}, check: func(t *testing.T, c gatewayConfig) {
+			if c.lifetime != 7*time.Minute {
+				t.Errorf("lifetime %v, want 7m", c.lifetime)
+			}
+		}},
+		{name: "JWT minutes zero", args: []string{"-base", "http://1c/x", "-jwt-minutes", "0"}, wantErr: "-jwt-minutes"},
 		{name: "http beyond loopback", args: []string{"-base", "http://1c/x", "-listen", "0.0.0.0:8787"}, wantErr: "localhost"},
+		{name: "https public, listening beyond loopback", args: []string{"-base", "http://1c/x", "-listen", "0.0.0.0:8787", "-public-url", "https://gw.example"}, wantErr: "localhost"},
 		{name: "http public name", args: []string{"-base", "http://1c/x", "-public-url", "http://gw.example"}, wantErr: "localhost"},
+		{name: "public URL not http", args: []string{"-base", "http://1c/x", "-public-url", "ftp://127.0.0.1"}, wantErr: "-public-url"},
+		{name: "https front on this machine", args: []string{"-base", "http://1c/x", "-public-url", "https://gw.example"}, check: func(t *testing.T, c gatewayConfig) {
+			if c.listen != gatewayDefaultListen || c.publicURL != "https://gw.example" {
+				t.Errorf("config %+v", c)
+			}
+		}},
 		{name: "localhost name", args: []string{"-base", "http://1c/x", "-public-url", "http://localhost:8787/"}, check: func(t *testing.T, c gatewayConfig) {
 			if c.publicURL != "http://localhost:8787" {
 				t.Errorf("publicURL %q", c.publicURL)

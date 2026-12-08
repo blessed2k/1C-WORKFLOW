@@ -13,8 +13,7 @@ import (
 const (
 	EventLogin        = "login"         // a user signed in through the browser
 	EventLoginDenied  = "login_denied"  // a sign-in was refused; Detail says why
-	EventTokenRefresh = "token_refresh" // a client renewed its work token
-	EventRevoke       = "revoke"        // a client gave its tokens up
+	EventAccessDenied = "access_denied" // tokens of a sign-in were refused and the sign-in revoked; Detail says why
 	EventToolCall     = "tool_call"     // a tool was called; Tool and Args say which and with what
 )
 
