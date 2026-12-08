@@ -158,7 +158,7 @@ type objectExistsOutput struct {
 	Exists  bool     `json:"exists"`
 	Object  string   `json:"object" jsonschema:"the type.name that was looked up"`
 	Similar []string `json:"similar,omitempty" jsonschema:"objects of the same type with a similar name, when there is no exact match"`
-	Count   int      `json:"count" jsonschema:"objects of this type in the configuration"`
+	Count   int      `json:"count" jsonschema:"how many objects of this metadata type the configuration declares (for Document: document kinds), not records in the base"`
 }
 
 // filterTree narrows a metadata tree by type and name substring. The unfiltered
@@ -596,7 +596,7 @@ func registerCoreTools(server *mcp.Server, describe func() (string, string), inf
 const (
 	configurationInfoDescription = "Returns the configuration's name, synonym, vendor, version and per-type object counts. Use it to get your bearings in an unfamiliar configuration, or to confirm the right export is active."
 	metadataTreeDescription      = "Configuration objects grouped by type (Catalog, Document, CommonModule, ...). Use it to find the exact name of an object you know approximately; narrow it with type= and like=, a full tree runs to hundreds of thousands of characters. For a yes/no question call object_exists."
-	objectExistsDescription      = "Whether an object of this type and name is in the active configuration, with near matches when it is not. Use it for the yes/no question instead of the metadata tree."
+	objectExistsDescription      = "Whether an object of this type and name is in the active configuration, with near matches when it is not. Use it for the yes/no question instead of the metadata tree. count is the number of objects of this type in the configuration (document kinds for Document), not records in the base."
 	objectStructureDescription   = "Attributes (with types), tabular sections, forms and commands of one object (type=Catalog name=Контрагенты), from the export or the live base. parts=forms (or attributes, tabular, commands, other) returns one section. Use it when you need an object's fields; when the index is available, get_object adds subscriptions, jobs and rights, and context_pack adds modules and usages."
 )
 
