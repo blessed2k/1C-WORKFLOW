@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/blessed2k/1C-WORKFLOW/internal/domain"
 )
@@ -27,6 +27,10 @@ type XMLSource struct {
 	// caller's manifest is not read on every call. Nil means the main export
 	// alone.
 	OtherComponents func() []ComponentRoot
+
+	// readFile reads a module for SearchCode; nil means os.ReadFile. Tests set
+	// it to make a read fail, which a file on disk cannot do portably.
+	readFile func(name string) ([]byte, error)
 }
 
 // ComponentRoot is the export root of one project component next to the main
@@ -278,7 +282,8 @@ func (s *XMLSource) formPath(ownerType, ownerName, formName string) (path, owner
 // SearchCode implements ConfigSource by scanning every .bsl module under the root
 // and under OtherComponents. The other roots go first: they hold the project's own
 // code, and in a standard configuration vendor modules would fill the limit
-// before an extension is reached.
+// before an extension is reached. The scan runs in parallel (searchRoots) and
+// answers exactly as a sequential one would.
 func (s *XMLSource) SearchCode(ctx context.Context, params SearchParams) (*SearchResult, error) {
 	if strings.TrimSpace(params.Query) == "" {
 		return nil, fmt.Errorf("empty search query")
@@ -308,13 +313,7 @@ func (s *XMLSource) SearchCode(ctx context.Context, params SearchParams) (*Searc
 		}
 	}
 
-	var walkErr error
-	for _, root := range roots {
-		walkErr = s.searchRoot(ctx, root, scope, matcher, limit, params.Total, result, &total)
-		if walkErr != nil {
-			break
-		}
-	}
+	walkErr := s.searchRoots(ctx, roots, scope, matcher, limit, params.Total, result, &total)
 	if walkErr != nil && walkErr != errStopWalk {
 		return nil, walkErr
 	}
@@ -330,64 +329,6 @@ func (s *XMLSource) SearchCode(ctx context.Context, params SearchParams) (*Searc
 	return result, nil
 }
 
-// searchRoot scans one export root into result. A named root is a component
-// next to the main export: its matches carry the name, and scope sees its
-// modules as <name>/<path>.
-func (s *XMLSource) searchRoot(ctx context.Context, root ComponentRoot, scope string, matcher func(string) bool, limit int, countAll bool, result *SearchResult, total *int) error {
-	return filepath.WalkDir(root.Dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".bsl") {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		rel, _ := filepath.Rel(root.Dir, path)
-		rel = filepath.ToSlash(rel)
-		scoped := rel
-		if root.Name != "" {
-			// A label for the scope filter, not a path on disk: always slashes.
-			scoped = strings.Join([]string{root.Name, rel}, "/")
-		}
-		if scope != "" && !strings.Contains(strings.ToLower(scoped), scope) {
-			return nil
-		}
-
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-
-		text := string(stripBOM(data))
-		procedure := ""
-		for i, line := range strings.Split(text, "\n") {
-			line = strings.TrimRight(line, "\r")
-			if name := declaredRoutine(line); name != "" {
-				procedure = name
-			}
-			if matcher(line) {
-				*total++
-				if len(result.Matches) < limit {
-					result.Matches = append(result.Matches, SearchMatch{
-						File: rel, Line: i + 1, Text: line, Procedure: procedure, Component: root.Name,
-					})
-					continue
-				}
-				result.Truncated = true
-				if !countAll {
-					// Without total=true the walk stops at the limit, so the
-					// count would be a lie; say so instead of implying a number.
-					return errStopWalk
-				}
-			}
-		}
-		return nil
-	})
-}
-
 // routineDecl matches a Процедура/Функция declaration, including an Экспорт
 // suffix and the English keywords.
 var routineDecl = regexp.MustCompile(`(?i)^\s*(?:Процедура|Функция|Procedure|Function)\s+([\p{L}\p{N}_]+)`)
@@ -401,11 +342,12 @@ func declaredRoutine(line string) string {
 	return m[1]
 }
 
-// errStopWalk stops WalkDir once the result limit is reached.
+// errStopWalk reports that the scan stopped at the result limit.
 var errStopWalk = fmt.Errorf("stop walk")
 
-// newMatcher builds a per-line predicate for the given search parameters.
-func newMatcher(params SearchParams) (func(string) bool, error) {
+// newMatcher builds the line matcher for the given search parameters: the
+// per-line predicate plus what lets a module be searched without it.
+func newMatcher(params SearchParams) (*lineMatcher, error) {
 	if params.Regex {
 		expr := params.Query
 		if params.IgnoreCase {
@@ -415,17 +357,32 @@ func newMatcher(params SearchParams) (func(string) bool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid regular expression: %w", err)
 		}
-		return re.MatchString, nil
+		m := &lineMatcher{line: re.MatchString, re: re}
+		// A regexp matches an invalid byte as U+FFFD, which a byte search for
+		// the prefix would not see. Go's prefix already stops before U+FFFD;
+		// the check does not rely on that.
+		if prefix, _ := re.LiteralPrefix(); prefix != "" && !strings.ContainsRune(prefix, utf8.RuneError) {
+			m.prefix = []byte(prefix)
+		}
+		return m, nil
 	}
 
 	if params.IgnoreCase {
 		needle := strings.ToLower(params.Query)
-		return func(line string) bool {
+		m := &lineMatcher{line: func(line string) bool {
 			return strings.Contains(strings.ToLower(line), needle)
-		}, nil
+		}}
+		if !strings.ContainsAny(needle, "\r\n") {
+			m.needle, m.fold = []byte(needle), true
+		}
+		return m, nil
 	}
 	needle := params.Query
-	return func(line string) bool {
+	m := &lineMatcher{line: func(line string) bool {
 		return strings.Contains(line, needle)
-	}, nil
+	}}
+	if !strings.ContainsAny(needle, "\r\n") {
+		m.needle = []byte(needle)
+	}
+	return m, nil
 }
