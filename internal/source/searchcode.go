@@ -3,6 +3,7 @@ package source
 import (
 	"bytes"
 	"context"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -19,6 +20,19 @@ import (
 // jobs: reading directory listings and scanning modules.
 func searchWorkers() int {
 	return min(max(runtime.NumCPU(), 2), 16)
+}
+
+// keptBuffer is the largest buffer a scan worker keeps for its next module.
+// Most modules are far smaller; a worker that kept the buffers of a 5 MB
+// module would hold them, twice over with ignoreCase, for the whole search.
+const keptBuffer = 1 << 20
+
+// scanBuffers are the buffers one scan worker reuses from module to module:
+// the module text and its lower case. Without them a search allocated the
+// whole export anew and left the garbage collector a gigabyte to chase.
+type scanBuffers struct {
+	read []byte
+	fold []byte
 }
 
 // moduleJob is one module of a search, in walk order. out receives its
@@ -69,13 +83,13 @@ func (s *XMLSource) searchRoots(ctx context.Context, roots []ComponentRoot, scop
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			var fold []byte
+			var buffers scanBuffers
 			for j := range jobs {
 				if err := ctx.Err(); err != nil {
 					j.out <- moduleHits{err: err}
 					continue
 				}
-				j.out <- s.scanModule(j, matcher, keep, countAll, &fold)
+				j.out <- s.scanModule(j, matcher, keep, countAll, &buffers)
 			}
 		}()
 	}
@@ -155,23 +169,55 @@ func (s *XMLSource) searchRoots(ctx context.Context, roots []ComponentRoot, scop
 	return walkErr
 }
 
-// readModule reads a module for SearchCode.
-func (s *XMLSource) readModule(path string) ([]byte, error) {
+// readModuleInto is os.ReadFile for SearchCode into *buf, which it keeps for
+// the next module unless it grew past keptBuffer. The text is valid until the
+// next call with the same buf.
+func (s *XMLSource) readModuleInto(path string, buf *[]byte) ([]byte, error) {
 	if s.readFile != nil {
 		return s.readFile(path)
 	}
-	return os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	// As os.ReadFile: room for the whole file plus one byte, so that the read
+	// that meets EOF needs no growth; a failed Stat only loses the hint.
+	size := 512
+	if info, err := f.Stat(); err == nil && info.Size() < math.MaxInt-1 {
+		size = max(size, int(info.Size())+1)
+	}
+	data := (*buf)[:0]
+	if cap(data) < size {
+		data = make([]byte, 0, size)
+	}
+	for {
+		n, err := f.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			if cap(data) <= keptBuffer {
+				*buf = data
+			}
+			return data, err
+		}
+		if len(data) == cap(data) {
+			data = append(data, 0)[:len(data)]
+		}
+	}
 }
 
 // scanModule reads one module and describes its first keep matching lines.
-// fold is the worker's buffer for the lower-cased text.
-func (s *XMLSource) scanModule(j *moduleJob, m *lineMatcher, keep int, countAll bool, fold *[]byte) moduleHits {
-	data, err := s.readModule(j.path)
+func (s *XMLSource) scanModule(j *moduleJob, m *lineMatcher, keep int, countAll bool, buffers *scanBuffers) moduleHits {
+	data, err := s.readModuleInto(j.path, &buffers.read)
 	if err != nil {
 		return moduleHits{err: err}
 	}
 	data = stripBOM(data)
-	starts, count := m.matchingLines(data, keep, countAll, fold)
+	starts, count := m.matchingLines(data, keep, countAll, &buffers.fold)
 	if len(starts) == 0 {
 		return moduleHits{count: count}
 	}
@@ -207,7 +253,9 @@ func (m *lineMatcher) matchingLines(data []byte, keep int, countAll bool, fold *
 		return indexLines(data, m.needle, keep, countAll)
 	case m.needle != nil:
 		folded, ok := foldLower(*fold, data)
-		*fold = folded
+		if cap(folded) <= keptBuffer {
+			*fold = folded
+		}
 		if ok {
 			return indexLines(folded, m.needle, keep, countAll)
 		}
