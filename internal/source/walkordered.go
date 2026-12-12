@@ -31,6 +31,13 @@ func walkOrdered(root string, workers int, fn fs.WalkDirFunc) error {
 	return err
 }
 
+// readAhead bounds the listings the readers hold read but not yet reached by
+// the walk. Without it the readers list the whole export long before a walk
+// that waits on module scans gets there: an export of 184 000 entries kept its
+// every listing alive, and the process peaked at several times the memory of
+// the sequential walk.
+const readAhead = 512
+
 // dirListing is the os.ReadDir result of one directory, read by whoever takes
 // it first: a reader goroutine ahead of the walk or the walk itself.
 type dirListing struct {
@@ -52,7 +59,11 @@ type dirReader struct {
 	cond   *sync.Cond
 	queue  listingQueue
 	closed bool
-	wg     sync.WaitGroup
+	// ahead counts the listings readers took and the walk has not waited for
+	// yet; readers stop taking more at readAhead. A subtree the walk skips
+	// keeps its count: the readers then slow down, the walk stays the same.
+	ahead int
+	wg    sync.WaitGroup
 }
 
 func newDirReader(workers int) *dirReader {
@@ -114,6 +125,15 @@ func (r *dirReader) wait(l *dirListing) {
 		return
 	}
 	<-l.done
+	r.release()
+}
+
+// release frees the read-ahead place of a listing a reader took.
+func (r *dirReader) release() {
+	r.mu.Lock()
+	r.ahead--
+	r.mu.Unlock()
+	r.cond.Broadcast()
 }
 
 // read lists l and queues its subdirectories for the readers.
@@ -151,7 +171,7 @@ func (r *dirReader) work() {
 	defer r.wg.Done()
 	for {
 		r.mu.Lock()
-		for len(r.queue) == 0 && !r.closed {
+		for (len(r.queue) == 0 || r.ahead >= readAhead) && !r.closed {
 			r.cond.Wait()
 		}
 		if r.closed {
@@ -159,9 +179,12 @@ func (r *dirReader) work() {
 			return
 		}
 		l := heap.Pop(&r.queue).(*dirListing)
+		r.ahead++
 		r.mu.Unlock()
 		if l.taken.CompareAndSwap(false, true) {
 			r.read(l)
+		} else {
+			r.release() // the walk got there first and read it itself
 		}
 	}
 }

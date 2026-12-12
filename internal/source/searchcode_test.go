@@ -126,6 +126,15 @@ func oracleSearchRoot(ctx context.Context, s *XMLSource, root ComponentRoot, sco
 	})
 }
 
+// readModule reads a module for the oracle as v0.3.0 did, with os.ReadFile,
+// unless the test fails reads through s.readFile.
+func (s *XMLSource) readModule(path string) ([]byte, error) {
+	if s.readFile != nil {
+		return s.readFile(path)
+	}
+	return os.ReadFile(path)
+}
+
 var oracleRoutineDecl = regexp.MustCompile(`(?i)^\s*(?:Процедура|Функция|Procedure|Function)\s+([\p{L}\p{N}_]+)`)
 
 func oracleDeclaredRoutine(line string) string {
