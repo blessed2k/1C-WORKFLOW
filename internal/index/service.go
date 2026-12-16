@@ -125,6 +125,13 @@ type Service struct {
 	// проект» — второй мьютекс здесь не сужает конкурентность сверх этого.
 	opMu    sync.Mutex
 	corpora map[domain.ComponentID]*componentCorpus
+	// corpusGen — номер поколения индекса, которому соответствует корпус: на
+	// нём он восстановлен из source_file или его опубликовал прогон этого
+	// сервиса. Запись другого процесса поколение сдвигает, а корпус в памяти
+	// не меняет, и сверка это ловит (corpussync.go, ADR-041). До первой сверки
+	// corpusGenKnown ложно. Под opMu, как и corpora.
+	corpusGen      int64
+	corpusGenKnown bool
 
 	stateMu           sync.Mutex
 	rebuilding        bool
@@ -158,6 +165,10 @@ type Service struct {
 	// walk: сам обход диска под opMu; подменяется только тестами пакета
 	// (число обходов и Close посреди обхода снаружи не наблюдаемы).
 	walk func(context.Context) (precheckWork, error)
+	// beforeWrite зовётся перед каждой попыткой write-транзакции инкремента,
+	// уже после сверки корпуса с индексом; подменяется только тестами пакета:
+	// запись другого процесса в этом промежутке иначе не воспроизвести.
+	beforeWrite func()
 }
 
 // NewService создаёт пайплайн поверх уже открытого store.Store.
@@ -252,18 +263,20 @@ func (s *Service) reindexLocked(ctx context.Context, mode Mode, comp domain.Comp
 
 	stages := newStageAccum()
 	full := mode == ModeFull
-	if !full {
-		// Гидратация — ДО открытия write-транзакции (ADR-028): она сама
-		// открывает read-транзакцию store, а полной пересборке корпус из
-		// индекса не нужен — она строит его с нуля.
-		hydrateStart := s.now()
-		for _, id := range ids {
-			s.ensureHydrated(ctx, id)
-		}
-		stages.mark(s.now, "hydrate", hydrateStart)
-	}
 	var results []ComponentResult
+	// genAtStart — поколение индекса на входе в write-транзакцию. Читается под
+	// блокировкой писателя, поэтому после COMMIT поколение равно ровно
+	// genAtStart+1: его и запоминает корпус.
+	var genAtStart int64
 	runAll := func(tx *store.WriteTx) error {
+		gen, err := tx.GenerationNumber()
+		if err != nil {
+			return fmt.Errorf("поколение индекса не прочитано: %w", err)
+		}
+		if !full && gen != s.corpusGen {
+			return errCorpusOutdated
+		}
+		genAtStart = gen
 		results = results[:0]
 		for _, id := range ids {
 			c, err := s.componentByID(id)
@@ -291,13 +304,40 @@ func (s *Service) reindexLocked(ctx context.Context, mode Mode, comp domain.Comp
 	}
 
 	if full {
+		// Полной пересборке корпус из индекса не нужен: она строит его с нуля.
 		err = s.st.Rebuild(ctx, runAll)
 	} else {
-		err = s.st.Write(ctx, runAll)
+		for attempt := 1; ; attempt++ {
+			// Сверка и гидратация — ДО открытия write-транзакции (ADR-028):
+			// обе сами открывают read-транзакцию store.
+			hydrateStart := s.now()
+			if err = s.syncCorpusLocked(ctx); err != nil {
+				break
+			}
+			for _, id := range ids {
+				s.ensureHydrated(ctx, id)
+			}
+			stages.mark(s.now, "hydrate", hydrateStart)
+			if s.beforeWrite != nil {
+				s.beforeWrite()
+			}
+			err = s.st.Write(ctx, runAll)
+			if !errors.Is(err, errCorpusOutdated) {
+				break
+			}
+			// Между сверкой и транзакцией в индекс записал другой процесс:
+			// транзакция откатилась, ничего не опубликовав, прогон повторяется
+			// с корпусом из свежего индекса.
+			if attempt == foreignWriteAttempts {
+				err = fmt.Errorf("%w: %d попытки подряд", err, attempt)
+				break
+			}
+		}
 	}
 	if err != nil {
 		return Result{}, err
 	}
+	s.corpusGen, s.corpusGenKnown = genAtStart+1, true
 
 	dur := s.now().Sub(start)
 	st, statusErr := s.st.Status(ctx)

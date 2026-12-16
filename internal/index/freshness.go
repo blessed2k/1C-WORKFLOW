@@ -200,6 +200,12 @@ func (s *Service) precheckWorkload(ctx context.Context) (precheckWork, error) {
 
 func (s *Service) precheckWorkloadLocked(ctx context.Context) (precheckWork, error) {
 	var work precheckWork
+	// Диск сравнивается с корпусом, а корпус обязан отвечать текущему
+	// поколению индекса: иначе после записи другого процесса счётчик
+	// расхождений считается от прошлого поколения (ADR-041). Нечитаемый индекс
+	// обход не роняет: корпус остаётся как есть, а отказ называет гидратация
+	// своей диагностикой (ADR-028 п.6).
+	_ = s.syncCorpusLocked(ctx)
 	for _, id := range s.sortedComponentIDs() {
 		if ctx.Err() != nil {
 			return work, ctx.Err()

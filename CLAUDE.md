@@ -69,7 +69,7 @@ live HTTP-коннектор по требованию на каждый выз�
 - `connector` — исходники BSL-расширения `МCPКоннектор` (live-режим), отдельный деплой от Go-кода
 - `evals`: задачи и раннер оценки качества `get_context_for_task` (`docs/evaluation-report.md`); `evals/findapi`: эталон и счётчик качества `find_api` (`docs/find-api-eval.md`)
 - `tools` — вспомогательные python-скрипты вне сборки: `measure_cache_rss.py` (замер памяти), `bsl_ls_report.py` (компактный отчёт bsl-language-server), `hooks/bsl_ready_methods.py` (хук Claude Code: ходовые методы БСП на первом обращении к `.bsl` и напоминание проверить записанный BSL на готовые методы)
-- `docs`: `architecture-index.md` и `architecture-graph.md` (архитектура), `adr/` (ADR-002...ADR-040), `tools-index.md`, `benchmarks.md` (замеры), `install.md`, `evaluation-report.md` (оценка качества), `find-api-eval.md` (эталон `find_api`)
+- `docs`: `architecture-index.md` и `architecture-graph.md` (архитектура), `adr/` (ADR-002...ADR-041), `tools-index.md`, `benchmarks.md` (замеры), `install.md`, `evaluation-report.md` (оценка качества), `find-api-eval.md` (эталон `find_api`)
 
 ## Ключевые файлы
 
@@ -110,6 +110,7 @@ live HTTP-коннектор по требованию на каждый выз�
 - `internal/index/parserversion.go`: `const ParserVersion` (сейчас 5); поднимает каждый, кто меняет ВЫХОД парсера
 - `internal/index/corpus.go`, `hydrate.go`, `envbuild.go` — резидентный корпус файлов, восстановление из `source_file`, `fileRecord.hydrated`, инвариант `buildEnvInput`
 - `internal/index/restore.go`: `restorePreviousState`, первый прогон компонента после перезапуска: прежние версии изменённых файлов поднимаются из `blob`, корпус разрешается против прежнего окружения, дальше идёт обычный `incrementalRepublishSet` (ADR-040); запасной путь с диагностикой `index_previous_state_unavailable` переопубликовывает компонент целиком
+- `internal/index/corpussync.go`: `syncCorpusLocked`, корпус действителен для одного поколения индекса (`Service.corpusGen`): перед обходом диска и перед инкрементом номер поколения сверяется, после записи другого процесса корпус сбрасывается и восстанавливается из `source_file`; `errCorpusOutdated` откатывает инкремент, если чужая запись прошла между сверкой и write-транзакцией (ADR-041)
 - `internal/index/freshness.go` — `precheckWork{changed, pending}`, `precheckWorkload`, `precheckChangedCount` (обёртка)
 - `internal/index/diskcheck.go`: `CachedFreshness` (дешёвый источник `stale` без запуска инкремента), исход обхода `diskCheck` с TTL/MaxAge (`Config.FreshnessTTL`/`FreshnessMaxAge`, 30 с / 5 мин), обход один на сервис (`diskFlight`, singleflight: синхронный путь, фон и прогрев `WarmFreshness` ждут общий, `opMu` берётся прерываемо с перепроверкой исхода, `Close` отменяет обход и ждёт горутину, после него `ErrServiceClosed`), типизированные причины `StaleReason`; каждый `precheckWorkload` пишет исход, прогон по всем компонентам сбрасывает его в «расхождений нет» на момент старта (ADR-036)
 - `internal/index/publish.go`, `publishderive.go`, `publishmeta2.go`, `publishforms.go` — публикация фактов в store; `publishModuleOwner` дописывает `module.owner_object_id` после прохода 1
@@ -558,6 +559,13 @@ guard по корпусу, сервер без файла индекса син�
   следующего обхода. `CachedFreshness` индекс не меняет и пересборку не планирует; не
   подменять её на `EnsureFresh` ради «точности»: тот синхронно гоняет инкремент в ответе
   инструмента, а бюджет p50 `find_symbol` 20 мс.
+- Индекс проекта открывают несколько процессов сразу (сервер каждой сессии, обновление по
+  расписанию), и писать может любой. Всё, что `index.Service` держит в памяти об индексе
+  (корпус, диагностики своего прогона), верно для одного номера поколения: `syncCorpusLocked`
+  сверяет его перед обходом диска и перед инкрементом (ADR-041). Номер после своей записи
+  берётся из write-транзакции («на входе плюс один»), а не чтением после фиксации: между ними
+  мог записать другой процесс. Не закрыто: полную пересборку другим процессом (новая эпоха)
+  работающий сервис не подхватывает; упавший прогон оставляет корпус впереди индекса.
 - `precheckWork` не сводить обратно к одному числу: «нужен ли прогон» решается по `changed`,
   «синхронно или в фон» — по `pending`. Одна правка после рестарта иначе уходит в синхронный
   инкремент, который дочитывает весь изменённый компонент (правка файла крупной конфигурации:
