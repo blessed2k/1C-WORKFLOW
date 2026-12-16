@@ -29,7 +29,7 @@ func expectedIdentityKeys(t *testing.T, project domain.ProjectID, component doma
 	}
 	var keys []string
 	for _, d := range discovered {
-		data, err := os.ReadFile(d.absPath)
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d.relPath)))
 		if err != nil {
 			t.Fatalf("ReadFile %s: %v", d.relPath, err)
 		}
@@ -80,7 +80,7 @@ func assertIdentitySetPresent(t *testing.T, ctx context.Context, st *store.Store
 			return err
 		}
 		for _, d := range discovered {
-			data, err := os.ReadFile(d.absPath)
+			data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d.relPath)))
 			if err != nil {
 				return err
 			}

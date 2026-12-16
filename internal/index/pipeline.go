@@ -111,34 +111,53 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 	// разошлись (или файл новый) — самый частый случай (ничего не менялось)
 	// не читает диск вообще.
 	var toRead []parseTask
+	var removed []string
+	// restored: в корпусе на входе есть записи, восстановленные из
+	// source_file (ADR-028), то есть это первый прогон компонента после
+	// перезапуска процесса и состояния «до» в памяти нет (ADR-040).
+	restored := false
 	if full {
 		for _, d := range discovered {
-			toRead = append(toRead, parseTask{relPath: d.relPath, absPath: d.absPath})
+			toRead = append(toRead, parseTask{relPath: d.relPath, absRoot: comp.AbsRoot})
 		}
 	} else {
+		// unparsed: восстановленные записи, которых правка не коснулась.
+		// Читаются, только если компонент вообще разбирается: без их фактов
+		// не собрать окружение резолвера (инвариант buildEnvInput).
+		var unparsed []parseTask
 		for _, d := range discovered {
 			old, known := corpus.files[d.relPath]
-			// Гидратированные записи (восстановленные из source_file, ADR-028)
-			// попадают в toRead ВСЕ и всегда, а не только изменившиеся: как
-			// только пайплайн по компоненту реально запустился, к моменту
-			// buildEnvInput в корпусе не должно остаться ни одной записи без
-			// разобранных фактов. Ради случая «изменений нет» шаг и делается —
-			// тогда пайплайн не запускается вовсе и читать нечего.
-			if !known || old.hydrated || old.parserVersion != ParserVersion ||
-				old.size != d.size || old.mtimeNS != d.mtimeNS {
-				toRead = append(toRead, parseTask{relPath: d.relPath, absPath: d.absPath})
+			task := parseTask{relPath: d.relPath, absRoot: comp.AbsRoot}
+			if known {
+				task.knownHash = old.contentHash
+				restored = restored || old.hydrated
+			}
+			switch {
+			case !known || old.parserVersion != ParserVersion ||
+				old.size != d.size || old.mtimeNS != d.mtimeNS:
+				toRead = append(toRead, task)
+			case old.hydrated:
+				unparsed = append(unparsed, task)
 			}
 		}
-	}
-
-	var removed []string
-	if !full {
-		for rel := range corpus.files {
+		for rel, old := range corpus.files {
 			if _, ok := byPath[rel]; !ok {
 				removed = append(removed, rel)
+				restored = restored || old.hydrated
 			}
 		}
 		sort.Strings(removed)
+
+		if len(toRead) == 0 && len(removed) == 0 {
+			// На диске компонент не менялся: его факты в индексе уже верны, и
+			// прогон по нему не идёт вовсе. Восстановленные записи остаются
+			// восстановленными (ADR-040): раньше принудительный reindex читал и
+			// переопубликовывал такой компонент целиком, и правка одного модуля
+			// расширения стоила полной перезаписи фактов всей конфигурации.
+			stages.mark(now, "fingerprint", fingerprintStart)
+			return stats, nil
+		}
+		toRead = append(toRead, unparsed...)
 	}
 
 	// oldSnapshots — состояние файлов ДО этого прохода, только для тех, что
@@ -157,6 +176,10 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 	// их писателю сразу, и blob уже лежит в транзакции.
 	blobs := make(map[string]store.PreparedBlob)
 	changedSet := make(map[string]bool, len(toRead))
+	// touched: файлы, у которых сдвинулись size/mtime при прежнем содержимом.
+	// Факты не переопубликуются, но фингерпринт в source_file обновляется:
+	// иначе после перезапуска файл снова выглядел бы изменённым.
+	var touched []*fileRecord
 	if len(toRead) > 0 {
 		// parse (§17 п.3): bounded worker pool — чтение и разбор тысяч
 		// файлов последовательно доминирует время cold-индексации (замерено
@@ -177,13 +200,24 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 			d := byPath[rec.relPath]
 			rec.size, rec.mtimeNS = d.size, d.mtimeNS
 			old, known := corpus.files[rec.relPath]
-			if known && !old.hydrated && old.parserVersion == rec.parserVersion &&
+			if known && old.parserVersion == rec.parserVersion &&
 				old.contentHash == rec.contentHash {
-				// mtime/size шевельнулись, содержимое — нет (touch без
-				// правки): факты не republish-им, но резидентную запись
-				// обновляем, чтобы следующий fingerprint не читал файл
-				// заново по тому же поводу (истина только hash, §17 п.2).
-				old.size, old.mtimeNS = d.size, d.mtimeNS
+				// Содержимое прежнее (истина только hash, §17 п.2): факты не
+				// republish-им. mtime/size шевельнулись (touch без правки):
+				// фингерпринт обновляется и в корпусе, и в source_file, чтобы
+				// ни следующий fingerprint, ни следующий процесс не читали
+				// файл заново по тому же поводу.
+				if old.size != d.size || old.mtimeNS != d.mtimeNS {
+					touched = append(touched, rec)
+				}
+				if old.hydrated {
+					// Восстановленная запись получает разобранные факты (они
+					// нужны окружению резолвера), но изменённой не считается:
+					// в индексе её факты уже лежат (ADR-040).
+					corpus.files[rec.relPath] = rec
+				} else {
+					old.size, old.mtimeNS = d.size, d.mtimeNS
+				}
 				continue
 			}
 			if known {
@@ -196,9 +230,37 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 	for _, rel := range removed {
 		delete(corpus.files, rel)
 	}
+	for _, rec := range touched {
+		if err := tx.TouchSourceFile(string(comp.ID), rec.relPath, rec.size, rec.mtimeNS); err != nil {
+			return stats, fmt.Errorf("фингерпринт %s: %w", rec.relPath, err)
+		}
+	}
 	stages.mark(now, "parse", parseStart)
 
 	resolveStart := now()
+	layer := comp.Layer()
+	if restored {
+		// Первый прогон после перезапуска: состояние «до» (факты прежних
+		// версий изменённых файлов и разрешение ссылок прошлого поколения)
+		// восстанавливается из индекса, и дальше идёт обычный инкремент по
+		// дельте имён, а не перепубликация компонента целиком (ADR-040).
+		before, diag, err := restorePreviousState(tx, project, comp.ID, layer, corpus, builtins, changedSet, oldSnapshots)
+		if err != nil {
+			return stats, err
+		}
+		if diag != nil {
+			// Прежняя версия файла из индекса не поднялась: дельту имён
+			// посчитать не из чего, компонент переопубликуется целиком, как
+			// до ADR-040. Пустая дельта молча оставила бы в индексе неверное
+			// разрешение ссылок.
+			stats.diagnostics = append(stats.diagnostics, *diag)
+			for rel := range corpus.files {
+				changedSet[rel] = true
+			}
+		} else {
+			beforeSymbolCount, beforeCountComplete = before, true
+		}
+	}
 	// Инвариант §17 п.7: после fingerprint/parse (corpus.files уже отражает
 	// новое состояние: изменения применены, удаления вычищены) число
 	// символов не должно падать на порядок — иначе это, вероятнее всего,
@@ -207,9 +269,11 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 	// пересборка не проверяется: там corpus строится с нуля и промежуточного
 	// «до» нет по определению; маленькие компоненты (< 20 символов) не
 	// проверяются — на них порядок величины ничего не говорит.
-	// beforeCountComplete=false — корпус на входе был гидратирован (первый
-	// прогон после перезапуска): снимок «до» неполон, сравнивать не с чем, и
-	// предохранитель пропускается сознательно, а не по недосмотру (ADR-028).
+	// beforeCountComplete=false — корпус на входе был гидратирован, а
+	// состояние «до» восстановить не удалось (образ прежней версии файла не
+	// найден): снимок «до» неполон, сравнивать не с чем, и предохранитель
+	// пропускается сознательно, а не по недосмотру (ADR-028). После
+	// восстановления (ADR-040) счёт «до» полон и на первом прогоне.
 	afterSymbolCount, _ := totalSymbolCount(corpus)
 	if !full && beforeCountComplete && beforeSymbolCount >= 20 && afterSymbolCount*10 < beforeSymbolCount {
 		return stats, fmt.Errorf(
@@ -217,7 +281,6 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 			comp.ID, beforeSymbolCount, afterSymbolCount)
 	}
 
-	layer := comp.Layer()
 	envInput, err := buildEnvInput(project, comp.ID, layer, corpus)
 	if err != nil {
 		// Инвариант ADR-028 нарушен: в корпусе осталась гидратированная
@@ -288,7 +351,7 @@ func runComponent(ctx context.Context, tx *store.WriteTx, project domain.Project
 	stats.filesChanged = len(republish)
 	stats.filesRemoved = len(removed)
 	stats.symbolCount = out.symbolCount
-	stats.diagnostics = out.diagnostics
+	stats.diagnostics = append(stats.diagnostics, out.diagnostics...)
 	stats.counts = out.counts
 	return stats, nil
 }

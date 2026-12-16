@@ -185,10 +185,11 @@ func TestPipelineAfterRestartReadsAllHydrated(t *testing.T) {
 	if len(res.Components) != 1 {
 		t.Fatalf("res.Components = %+v, want один компонент", res.Components)
 	}
-	// Первый инкремент после перезапуска перепубликовывает компонент целиком
-	// (4 файла фикстуры) — сознательная консервативность, ADR-028.
-	if res.Components[0].FilesChanged != 4 {
-		t.Errorf("FilesChanged = %d, want 4", res.Components[0].FilesChanged)
+	// Прочитаны все 4 файла фикстуры, переопубликован один изменённый
+	// (ADR-040; до него первый инкремент после перезапуска перепубликовывал
+	// компонент целиком, ADR-028).
+	if res.Components[0].FilesChanged != 1 {
+		t.Errorf("FilesChanged = %d, want 1", res.Components[0].FilesChanged)
 	}
 
 	corpus := restarted.corpusFor("cfg")
