@@ -658,6 +658,23 @@ var nodeEdits = incrementScenario{
 }
 
 func checkIncrementRows(t *testing.T, fillers int, sc incrementScenario) {
+	var resident, restarted []int
+	t.Run("тот же процесс", func(t *testing.T) { resident = checkIncrementRowsMode(t, fillers, sc, false) })
+	// Тот же сценарий, но перед каждым инкрементом процесс «перезапущен»:
+	// новый Service над тем же хранилищем, корпус восстановлен из индекса.
+	// Первый прогон после перезапуска обязан дать те же строки, что чистая
+	// пересборка, и переопубликовать ровно те же файлы, что прогон того же
+	// процесса: состояние «до» восстановлено, а не заменено перепубликацией
+	// компонента целиком (ADR-040).
+	t.Run("после перезапуска", func(t *testing.T) { restarted = checkIncrementRowsMode(t, fillers, sc, true) })
+	if fmt.Sprint(resident) != fmt.Sprint(restarted) {
+		t.Errorf("переопубликовано файлов по инкрементам: тот же процесс %v, после перезапуска %v", resident, restarted)
+	}
+}
+
+// checkIncrementRowsMode возвращает число переопубликованных файлов каждого
+// инкремента сценария.
+func checkIncrementRowsMode(t *testing.T, fillers int, sc incrementScenario, restart bool) []int {
 	ctx := context.Background()
 	root := writeFixtureComponent(t)
 	filler := map[string]string{}
@@ -680,6 +697,7 @@ func checkIncrementRows(t *testing.T, fillers int, sc incrementScenario) {
 	if _, err := svcA.Reindex(ctx, ModeFull, ""); err != nil {
 		t.Fatalf("A: Reindex(full): %v", err)
 	}
+	var republished []int
 
 	write := func(rel, content string) {
 		p := filepath.Join(root, filepath.FromSlash(rel))
@@ -696,9 +714,17 @@ func checkIncrementRows(t *testing.T, fillers int, sc incrementScenario) {
 	}
 	for i, edit := range append([]func(func(string, string), func(string)){sc.edit}, sc.then...) {
 		edit(write, remove)
-		if _, err := svcA.Reindex(ctx, ModeIncremental, ""); err != nil {
+		if restart {
+			svcA.Close()
+			svcA = NewService(stA, "proj", testManifest(t, root), nil, Config{})
+			restarted := svcA
+			t.Cleanup(func() { restarted.Close() })
+		}
+		res, err := svcA.Reindex(ctx, ModeIncremental, "")
+		if err != nil {
 			t.Fatalf("A: Reindex(incremental) №%d: %v", i+1, err)
 		}
+		republished = append(republished, res.Components[0].FilesChanged)
 	}
 
 	stB := openTestStore(t)
@@ -738,6 +764,7 @@ func checkIncrementRows(t *testing.T, fillers int, sc incrementScenario) {
 			t.Errorf("таблица %s: инкремент и чистая пересборка разошлись\n%s", table, diff)
 		}
 	}
+	return republished
 }
 
 // diffRows: строки, которые есть только в одной стороне (мультимножества).

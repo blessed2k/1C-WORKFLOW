@@ -275,6 +275,19 @@ func (tx *ReadTx) SourceFileID(componentID, relPath string) (int64, bool, error)
 	return id, err == nil, err
 }
 
+// TouchSourceFile переписывает size и mtime_ns файла, содержимое которого не
+// менялось (тот же content_hash): факты файла остаются как есть. Без этого
+// файл, у которого сдвинулось только время изменения, после перезапуска
+// процесса снова выглядел бы изменённым, и компонент читался бы с диска
+// целиком при каждом первом прогоне (ADR-040). Неизвестный файл: без ошибки.
+func (tx *WriteTx) TouchSourceFile(componentID, relPath string, size, mtimeNS int64) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	return tx.c.exec(tx.ctx, `UPDATE source_file SET size=?, mtime_ns=? WHERE component_id=? AND rel_path=?`,
+		size, mtimeNS, componentID, relPath)
+}
+
 // DeleteSourceFiles удаляет файлы вместе с их фактами и аспектами (шаг (2)
 // раздела 15) и выполняет обязательный шаг (1b) для ссылок, чьи цели исчезают.
 //

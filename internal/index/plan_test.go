@@ -33,7 +33,7 @@ func planFixture(t *testing.T, extra map[string]string) (planContext, *component
 	}
 	corpus := newComponentCorpus("cfg")
 	for _, d := range discovered {
-		data, err := os.ReadFile(d.absPath)
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(d.relPath)))
 		if err != nil {
 			t.Fatal(err)
 		}

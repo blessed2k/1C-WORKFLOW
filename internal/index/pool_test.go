@@ -30,7 +30,7 @@ func TestParsePoolPacksBlob(t *testing.T) {
 		if err := os.WriteFile(abs, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		tasks = append(tasks, parseTask{relPath: rel, absPath: abs})
+		tasks = append(tasks, parseTask{relPath: rel, absRoot: dir})
 	}
 
 	// Образы уходят писателю прямо из пула: store принимает их в той же
@@ -80,5 +80,57 @@ func TestParsePoolPacksBlob(t *testing.T) {
 		if r.blob.Hash() != r.rec.contentHash {
 			t.Errorf("%s: хэш образа %q, записи %q", r.rec.relPath, r.blob.Hash(), r.rec.contentHash)
 		}
+	}
+}
+
+// TestParsePoolKnownHashAndUnsafePath: два правила пула из ADR-040. Файл,
+// содержимое которого совпало с уже лежащим в индексе (knownHash), разобран,
+// но образ для blob не готовится. Путь, не прошедший workspace.SafeJoin, не
+// читается и результата не даёт.
+func TestParsePoolKnownHashAndUnsafePath(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "Снаружи.bsl")
+	body := []byte("Процедура Тест() Экспорт\nКонецПроцедуры\n")
+	for _, abs := range []string{filepath.Join(dir, "Прежний.bsl"), filepath.Join(dir, "Новый.bsl"), outside} {
+		if err := os.WriteFile(abs, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escape, err := filepath.Rel(dir, outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		task     parseTask
+		wantRec  bool
+		wantBlob bool
+	}{
+		{"содержимое совпало с индексом", parseTask{relPath: "Прежний.bsl", absRoot: dir, knownHash: store.HashContent(body)}, true, false},
+		{"в индексе другое содержимое", parseTask{relPath: "Новый.bsl", absRoot: dir, knownHash: store.HashContent([]byte("прежнее"))}, true, true},
+		{"нового файла в индексе нет", parseTask{relPath: "Новый.bsl", absRoot: dir}, true, true},
+		{"путь выходит за корень", parseTask{relPath: filepath.ToSlash(escape), absRoot: dir}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			results, err := runParsePool(context.Background(), 2, []parseTask{tc.task}, nil)
+			if err != nil {
+				t.Fatalf("runParsePool: %v", err)
+			}
+			if got := len(results) == 1; got != tc.wantRec {
+				t.Fatalf("результатов %d, запись ожидалась: %v", len(results), tc.wantRec)
+			}
+			if !tc.wantRec {
+				return
+			}
+			r := results[0]
+			if r.rec.contentHash != store.HashContent(body) || r.rec.bslModule == nil {
+				t.Errorf("запись не разобрана: contentHash=%q bslModule=%v", r.rec.contentHash, r.rec.bslModule != nil)
+			}
+			if got := r.blob.Hash() != ""; got != tc.wantBlob {
+				t.Errorf("образ для blob: %v, ожидалось %v", got, tc.wantBlob)
+			}
+		})
 	}
 }
